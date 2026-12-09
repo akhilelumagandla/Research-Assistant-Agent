@@ -16,6 +16,7 @@ class Source(TypedDict):
 class ResearchState(TypedDict):
     question: str
     sub_questions: list[str]
+    # one entry per sub-question: {"sub_question": str, "results": [{title, url, content}], "error": str | None}
     search_results: list[dict]
     sources: list[Source]
     draft: str

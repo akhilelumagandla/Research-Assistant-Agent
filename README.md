@@ -5,7 +5,7 @@ Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
 Conversations and results are persisted so any chat can be resumed.
 
-> Status: Day 1 of 14. Graph skeleton runs end to end with stub nodes.
+> Status: Day 2 of 14. Planner (LLM) and searcher (Tavily) are real; reader, writer and critic are stubs.
 
 ## Problem
 
@@ -98,14 +98,14 @@ cp .env.example .env        # Windows: copy .env.example .env  (then add your ke
 ## Run the stub graph
 
 ```bash
-python -m app.agent.graph
-pytest
+pytest                                   # offline, uses fakes
+python -m app.agent.graph "your question"   # live: needs API keys in .env
 ```
 
 ## Roadmap
 
 - [x] Day 1: spec, repo, state, stub nodes, compiled graph
-- [ ] Day 2: real planner (LLM) and searcher (Tavily)
+- [x] Day 2: real planner (LLM) and searcher (Tavily)
 - [ ] Day 3: reader node and citations
 - [ ] Day 4: critic and revise loop
 - [ ] Day 5: custom MCP server

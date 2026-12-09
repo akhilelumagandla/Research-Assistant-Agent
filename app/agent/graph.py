@@ -1,4 +1,9 @@
-"""Wires the nodes into a LangGraph and decides when the revise loop stops."""
+"""Wires the nodes into a LangGraph and decides when the revise loop stops.
+
+Run live:  python -m app.agent.graph "your research question"
+"""
+import sys
+
 from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
@@ -31,8 +36,10 @@ def build_graph():
 
 if __name__ == "__main__":
     graph = build_graph()
-    state = initial_state("How do transformers handle long context?")
+    question = " ".join(sys.argv[1:]) or "How do transformers handle long context?"
+    state = initial_state(question)
     for step in graph.stream(state, stream_mode="updates"):
         for node, update in step.items():
             print(f"--- {node} ---")
             print(update)
+            print()
