@@ -1,0 +1,12 @@
+[
+  {"id": 1, "type": "factual", "question": "What is the difference between bagging and boosting?"},
+  {"id": 2, "type": "factual", "question": "How does the attention mechanism in transformers work?"},
+  {"id": 3, "type": "factual", "question": "What is retrieval-augmented generation and why is it used?"},
+  {"id": 4, "type": "comparative", "question": "Compare LoRA and full fine-tuning for large language models."},
+  {"id": 5, "type": "comparative", "question": "Compare PostgreSQL with MongoDB for storing chat history."},
+  {"id": 6, "type": "comparative", "question": "Compare LangGraph and CrewAI for building agents."},
+  {"id": 7, "type": "recent", "question": "What are the latest developments in the Model Context Protocol?"},
+  {"id": 8, "type": "recent", "question": "What are recent advances in long-context language models?"},
+  {"id": 9, "type": "factual", "question": "How do vector databases perform similarity search?"},
+  {"id": 10, "type": "recent", "question": "What are current best practices for evaluating LLM agents?"}
+]

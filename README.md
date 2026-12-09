@@ -1,0 +1,115 @@
+# Research Assistant Agent
+
+A multi-step AI research agent built with **LangGraph**, **MCP** and **FastAPI**.
+Give it a question; it plans sub-questions, searches the web, reads sources,
+writes a cited report, and critiques its own draft before returning it.
+Conversations and results are persisted so any chat can be resumed.
+
+> Status: Day 1 of 14. Graph skeleton runs end to end with stub nodes.
+
+## Problem
+
+Researching a topic means searching, skimming, cross-checking and summarizing,
+which takes hours. This agent does that loop in minutes and keeps every claim
+traceable to a source.
+
+## Users
+
+Students and developers who want a cited, trustworthy summary of a topic fast.
+
+## Inputs and outputs
+
+- **In:** a research question (text).
+- **Out:** a Markdown report with numbered citations `[1]`, `[2]`, streamed step by step.
+
+## Architecture
+
+```
+START → planner → searcher → reader → writer → critic ──(needs revision and rounds < 2)──→ writer
+                                                   └──(good enough)──→ END
+```
+
+| Node | Responsibility | Writes to state |
+|---|---|---|
+| planner | Break the question into 3-5 sub-questions | `sub_questions` |
+| searcher | Run a web search per sub-question | `search_results` |
+| reader | Fetch top pages, extract relevant passages | `sources` |
+| writer | Draft a report citing only `sources` | `draft` |
+| critic | Check claims against sources, give verdict + feedback | `critique`, `needs_revision`, `revision_count` |
+
+Planned system (built over later days):
+
+```
+Client → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server (search, PDF reader)
+                  │
+                  └→ PostgreSQL (users, threads, messages) + pgvector (long-term memory)
+```
+
+## Persistence (planned)
+
+- **Short-term memory:** LangGraph checkpointer stores per-thread state, so chats can be resumed.
+- **Long-term memory:** vector store of past findings and preferences, retrievable across threads.
+- **Chat history:** every message saved in PostgreSQL.
+
+## Definition of "working"
+
+- Every claim in a report maps to a source URL.
+- At least 80% citation accuracy on the 30-question eval set (`evals/`).
+- A report takes under ~2 minutes and costs a few cents.
+
+## Non-goals (for now)
+
+Multi-user auth, a polished UI, and anything beyond the core research loop.
+
+## Project structure
+
+```
+research-agent/
+├── app/
+│   ├── agent/        # state, nodes, graph, prompts
+│   ├── tools/        # search and page-fetch tools
+│   ├── api/          # FastAPI routes
+│   ├── db/           # database models and sessions
+│   └── config.py     # settings from environment variables
+├── mcp_server/       # custom MCP server
+├── evals/            # test questions and scoring
+├── tests/
+├── .env.example
+├── pyproject.toml
+├── Dockerfile
+└── README.md
+```
+
+## Setup
+
+```bash
+git clone <your-repo-url> && cd research-agent
+python -m venv .venv
+
+# Windows (PowerShell)
+.venv\Scripts\Activate.ps1
+# macOS / Linux
+source .venv/bin/activate
+
+pip install -e ".[dev]"
+cp .env.example .env        # Windows: copy .env.example .env  (then add your keys)
+```
+
+## Run the stub graph
+
+```bash
+python -m app.agent.graph
+pytest
+```
+
+## Roadmap
+
+- [x] Day 1: spec, repo, state, stub nodes, compiled graph
+- [ ] Day 2: real planner (LLM) and searcher (Tavily)
+- [ ] Day 3: reader node and citations
+- [ ] Day 4: critic and revise loop
+- [ ] Day 5: custom MCP server
+- [ ] Day 6-7: FastAPI endpoint and streaming
+- [ ] Day 8-10: database, checkpointer, long-term memory
+- [ ] Day 11-12: frontend and evaluation
+- [ ] Day 13-14: Docker, deploy, demo

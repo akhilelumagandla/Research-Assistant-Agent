@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-agent"
+version = "0.1.0"
+description = "Multi-step research assistant agent with LangGraph, MCP and FastAPI"
+requires-python = ">=3.10"
+dependencies = [
+    "langgraph",
+    "langchain-anthropic",
+    "tavily-python",
+    "pydantic-settings",
+    "fastapi",
+    "uvicorn[standard]",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
