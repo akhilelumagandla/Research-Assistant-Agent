@@ -106,7 +106,7 @@ python -m app.agent.graph "your question"   # live: needs API keys in .env
 
 - [x] Day 1: spec, repo, state, stub nodes, compiled graph
 - [x] Day 2: real planner (LLM) and searcher (Tavily)
-- [ ] Day 3: reader node and citations
+- [x] Day 3: reader node and citations
 - [ ] Day 4: critic and revise loop
 - [ ] Day 5: custom MCP server
 - [ ] Day 6-7: FastAPI endpoint and streaming

@@ -1,17 +1,22 @@
 """Graph nodes. Each takes the state and returns a partial state update.
 
 Day 2: planner (LLM) and searcher (Tavily) are real.
-reader, writer and critic are still stubs and get replaced on Days 3-4.
+Day 3: reader (page fetching + passage extraction) and writer (cited report) are real.
+critic is still a stub and gets replaced on Day 4.
 """
 import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 
 from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.llm import get_llm
+from app.tools.fetch import FetchError, fetch_page
 from app.tools.search import SearchError, search_web
 
-from .prompts import PLANNER_PROMPT
+from .prompts import PLANNER_PROMPT, WRITER_PROMPT
 from .state import ResearchState
 
 log = logging.getLogger(__name__)
@@ -59,33 +64,127 @@ def searcher(state: ResearchState) -> dict:
     return {"search_results": results}
 
 
-# ----------------------------------------------- STUBS (Days 3-4 replace)
-def reader(state: ResearchState) -> dict:
-    """Interim: turn search snippets into numbered sources (deduplicated by URL).
-    Day 3 replaces this with real page fetching and passage extraction."""
-    sources, seen = [], set()
-    for entry in state["search_results"]:
-        for hit in entry["results"]:
-            if hit["url"] in seen:
+# ----------------------------------------------------------------- reader
+def _candidates(search_results: list[dict]) -> list[dict]:
+    """Unique hits, interleaved across sub-questions (every sub-question's top hit
+    first, then every second hit, ...) so the source cap doesn't favour the first one."""
+    out, seen = [], set()
+    for rank_group in zip_longest(*[e["results"] for e in search_results]):
+        for entry, hit in zip(search_results, rank_group):
+            if hit is None or hit["url"] in seen:
                 continue
             seen.add(hit["url"])
-            sources.append(
-                {
-                    "id": len(sources) + 1,
-                    "url": hit["url"],
-                    "title": hit["title"],
-                    "passages": [hit["content"]] if hit["content"] else [],
-                }
-            )
+            out.append({**hit, "sub_question": entry["sub_question"]})
+    return out
+
+
+def _chunk_text(text: str, size: int) -> list[str]:
+    """Group paragraphs into chunks of at most ~`size` characters."""
+    chunks, current = [], ""
+    for para in (p.strip() for p in text.split("\n")):
+        if not para:
+            continue
+        if current and len(current) + len(para) + 1 > size:
+            chunks.append(current)
+            current = ""
+        current = f"{current}\n{para}".strip()
+    if current:
+        chunks.append(current)
+    return [c[:size] for c in chunks]
+
+
+def _pick_passages(text: str, query: str, k: int, size: int) -> list[str]:
+    """Keep the k chunks that share the most words with the query, in page order."""
+    chunks = _chunk_text(text, size)
+    terms = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 3}
+
+    def score(i: int) -> int:
+        low = chunks[i].lower()
+        return sum(t in low for t in terms)
+
+    best = sorted(range(len(chunks)), key=lambda i: -score(i))[:k]  # stable: ties keep page order
+    return [chunks[i] for i in sorted(best)]
+
+
+def _read_one(cand: dict) -> list[str]:
+    """Passages for one search hit. Falls back to the search snippet if the page can't be read."""
+    try:
+        text = fetch_page(cand["url"])
+        passages = _pick_passages(text, cand["sub_question"], settings.passages_per_source, settings.passage_chars)
+        if passages:
+            return passages
+    except FetchError as exc:
+        log.warning("fetch failed, falling back to snippet: %s", exc)
+    return [cand["content"]] if cand.get("content") else []
+
+
+def reader(state: ResearchState) -> dict:
+    """Fetch the pages behind the search hits and keep the passages the writer may cite."""
+    cands = _candidates(state["search_results"])[: settings.max_sources]
+    with ThreadPoolExecutor(max_workers=settings.fetch_workers) as pool:
+        all_passages = list(pool.map(_read_one, cands))
+
+    sources = []
+    for cand, passages in zip(cands, all_passages):
+        if not passages:
+            continue
+        sources.append(
+            {
+                "id": len(sources) + 1,
+                "url": cand["url"],
+                "title": cand["title"] or cand["url"],
+                "passages": passages,
+            }
+        )
+    if not sources:
+        raise RuntimeError("Reader found no readable sources")
     return {"sources": sources}
 
 
+# ----------------------------------------------------------------- writer
+_CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_SOURCES_TAIL = re.compile(r"\n#{1,6}\s*(?:sources|references)\b.*\Z", re.IGNORECASE | re.DOTALL)
+
+
+def _as_text(content) -> str:
+    """Gemini may return a plain string or a list of content parts."""
+    if isinstance(content, str):
+        return content
+    return "".join(p if isinstance(p, str) else p.get("text", "") for p in content)
+
+
+def _format_sources(sources: list[dict]) -> str:
+    return "\n\n".join(
+        f"[{s['id']}] {s['title']}\nURL: {s['url']}\n" + "\n".join(s["passages"]) for s in sources
+    )
+
+
+def _finalize_report(body: str, sources: list[dict]) -> str:
+    """Drop citations that point to non-existent sources, then append the Sources list
+    ourselves, so every URL in the report comes from the state and never from the LLM."""
+    valid = {s["id"] for s in sources}
+
+    def fix(match: re.Match) -> str:
+        keep = [n for n in re.findall(r"\d+", match.group(1)) if int(n) in valid]
+        return f"[{', '.join(keep)}]" if keep else ""
+
+    body = _SOURCES_TAIL.sub("", body.strip())
+    body = _CITATION.sub(fix, body).strip()
+    refs = "\n".join(f"- [{s['id']}] [{s['title']}]({s['url']})" for s in sources)
+    return f"{body}\n\n## Sources\n\n{refs}"
+
+
 def writer(state: ResearchState) -> dict:
-    cites = " ".join(f"[{s['id']}]" for s in state["sources"])
-    note = f" (revised after: {state['critique']})" if state["critique"] else ""
-    return {"draft": f"# Report: {state['question']}\n\nDummy findings {cites}{note}"}
+    if not state["sources"]:
+        raise RuntimeError("Writer has no sources to cite")
+    human = f"Question: {state['question']}\n\nSources:\n{_format_sources(state['sources'])}"
+    if state["critique"] and state["draft"]:
+        human += f"\n\nPrevious draft:\n{state['draft']}\n\nReviewer feedback to address:\n{state['critique']}"
+    response = get_llm().invoke([("system", WRITER_PROMPT), ("human", human)])
+    return {"draft": _finalize_report(_as_text(response.content), state["sources"])}
 
 
+# --------------------------------------------------- STUB (Day 4 replaces)
 def critic(state: ResearchState) -> dict:
     # Stub always asks for a revision so the writer <-> critic loop is exercised.
     return {

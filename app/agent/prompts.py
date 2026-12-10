@@ -11,9 +11,18 @@ Rules:
   trade-offs, and recent developments when relevant.
 - No overlap or near-duplicates. No yes/no questions."""
 
-WRITER_PROMPT = """You are a research writer. Write a clear Markdown report that
-answers the question using ONLY the provided sources. Cite with [n] after each
-claim. If the sources do not support a claim, leave it out."""
+WRITER_PROMPT = """You are a research writer. Write a clear, well-structured
+Markdown report that answers the question using ONLY the numbered sources provided.
+
+Rules:
+- Start with a one-line "# " title, then a short summary paragraph, then
+  sections with "## " headings.
+- After every factual claim, cite the supporting source(s) like [1] or [1][3].
+  Use only source numbers that appear in the source list.
+- If sources disagree, say so and cite both.
+- If the sources do not support a claim, leave it out. Do not use outside knowledge.
+- Do NOT write a Sources or References section; it is added automatically.
+- Be concise: roughly 400 to 700 words."""
 
 CRITIC_PROMPT = """You are a strict fact-checker. Compare each claim in the draft
 against the sources. List unsupported or wrongly cited claims. End with
