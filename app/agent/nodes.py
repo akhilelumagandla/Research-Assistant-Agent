@@ -3,6 +3,8 @@
 Day 2: planner (LLM) and searcher (Tavily) are real.
 Day 3: reader (page fetching + passage extraction) and writer (cited report) are real.
 Day 4: critic (LLM fact-checker) is real, and every LLM call retries transient errors.
+Day 5: search and page reading go through our own MCP server (see app/tools/mcp_tools.py),
+       which also adds PDF and arXiv reading.
 """
 import logging
 import re
@@ -14,8 +16,9 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.llm import get_llm
-from app.tools.fetch import FetchError, fetch_page
-from app.tools.search import SearchError, search_web
+from app.tools.fetch import FetchError
+from app.tools.mcp_tools import fetch_page, search_web  # served by mcp_server/server.py
+from app.tools.search import SearchError
 
 from .prompts import CRITIC_PROMPT, PLANNER_PROMPT, WRITER_PROMPT
 from .retry import invoke_with_retry

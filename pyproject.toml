@@ -16,13 +16,15 @@ dependencies = [
     "uvicorn[standard]",
     "httpx",
     "trafilatura",
+    "mcp>=1.2,<3",
+    "pypdf>=4",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest"]
 
 [tool.setuptools.packages.find]
-include = ["app*"]
+include = ["app*", "mcp_server*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

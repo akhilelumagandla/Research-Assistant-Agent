@@ -35,11 +35,17 @@ def build_graph():
 
 
 if __name__ == "__main__":
+    from app.tools.mcp_client import call_summary, get_client
+
     graph = build_graph()
     question = " ".join(sys.argv[1:]) or "How do transformers handle long context?"
     state = initial_state(question)
-    for step in graph.stream(state, stream_mode="updates"):
-        for node, update in step.items():
-            print(f"--- {node} ---")
-            print(update)
-            print()
+    try:
+        for step in graph.stream(state, stream_mode="updates"):
+            for node, update in step.items():
+                print(f"--- {node} ---")
+                print(update)
+                print()
+    finally:
+        print(f"MCP tool calls this run: {call_summary() or 'none (MCP disabled or not used)'}")
+        get_client().close()  # stops the MCP server subprocess
