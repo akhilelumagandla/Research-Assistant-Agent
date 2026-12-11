@@ -5,7 +5,7 @@ Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
 Conversations and results are persisted so any chat can be resumed.
 
-> Status: Day 5 of 14. The full research loop works (planner, searcher, reader, writer, critic with a 2-round revise loop), and the agent now gets its tools from our own MCP server, which can also read PDFs and arXiv papers.
+> Status: Day 6 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, and is now served over HTTP by a FastAPI app (`POST /chat`).
 
 ## Problem
 
@@ -20,7 +20,7 @@ Students and developers who want a cited, trustworthy summary of a topic fast.
 ## Inputs and outputs
 
 - **In:** a research question (text).
-- **Out:** a Markdown report with numbered citations `[1]`, `[2]`, streamed step by step.
+- **Out:** a Markdown report with numbered citations `[1]`, `[2]`, plus the list of sources. Streaming step by step arrives on Day 7.
 
 ## Architecture
 
@@ -57,6 +57,22 @@ nodes.py → app/tools/mcp_tools.py → mcp_client.py ⇄ (stdio) ⇄ mcp_server
 - If the MCP server cannot start, the agent logs a warning and calls the same tools in-process. `USE_MCP=false` in `.env` does that on purpose.
 - Details: [`mcp_server/README.md`](mcp_server/README.md).
 
+HTTP API (Day 6):
+
+```
+Client → FastAPI (app/api/main.py) → compiled LangGraph (built once) ⇄ MCP server
+              │
+              └─ Pydantic schemas validate every request and response (app/api/schemas.py)
+```
+
+| Endpoint | Description |
+|---|---|
+| `GET /health` | Liveness check: `{"status": "ok", "version": "..."}` |
+| `POST /chat` | Body `{"question": "..."}` (3-500 chars). Runs the whole agent and returns `question`, `report`, `sub_questions`, `sources`, `revision_count`, `elapsed_seconds` |
+| `GET /docs` | Interactive Swagger UI (try `/chat` from the browser) |
+
+Status codes: `200` success, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A `/chat` call takes roughly 30-120 seconds because it runs the full loop.
+
 Planned system (built over later days):
 
 ```
@@ -74,7 +90,7 @@ Client → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server
 ## Definition of "working"
 
 - Every claim in a report maps to a source URL.
-- At least 80% citation accuracy on the 30-question eval set (`evals/`).
+- At least 80% citation accuracy on the eval set (`evals/`).
 - A report takes under ~2 minutes and costs a few cents.
 
 ## Non-goals (for now)
@@ -88,7 +104,7 @@ research-agent/
 ├── app/
 │   ├── agent/        # state, nodes, graph, prompts, retry
 │   ├── tools/        # search, fetch, pdf, arxiv, MCP client and gateway
-│   ├── api/          # FastAPI routes
+│   ├── api/          # FastAPI app (main.py) and Pydantic schemas (schemas.py)
 │   ├── db/           # database models and sessions
 │   └── config.py     # settings from environment variables
 ├── mcp_server/       # custom MCP server (web_search, fetch_webpage, read_pdf, fetch_arxiv)
@@ -118,13 +134,27 @@ cp .env.example .env        # Windows: copy .env.example .env  (then add your ke
 ## Run
 
 ```bash
-pytest                                   # offline, uses fakes
-python -m app.agent.graph "your question"   # live: needs API keys in .env
+pytest                                      # offline, uses fakes
+python -m app.agent.graph "your question"   # live CLI run: needs API keys in .env
 python -m app.tools.mcp_client              # start the MCP server and list its tools
+uvicorn app.api.main:app --reload           # start the API on http://127.0.0.1:8000
 ```
 
-After the run, the last line shows how many calls went through MCP, e.g.
-`MCP tool calls this run: {'web_search': 4, 'fetch_webpage': 7, 'read_pdf': 1}`.
+Call the API (Windows PowerShell):
+
+```powershell
+Invoke-RestMethod -Uri http://127.0.0.1:8000/chat -Method Post -ContentType "application/json" `
+  -Body '{"question": "What is the difference between bagging and boosting?"}' | ConvertTo-Json -Depth 5
+```
+
+or with curl (macOS / Linux):
+
+```bash
+curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
+  -d '{"question": "What is the difference between bagging and boosting?"}'
+```
+
+Easiest: open http://127.0.0.1:8000/docs, expand `POST /chat`, click "Try it out".
 
 ## Roadmap
 
@@ -133,7 +163,8 @@ After the run, the last line shows how many calls went through MCP, e.g.
 - [x] Day 3: reader node and citations
 - [x] Day 4: critic and revise loop
 - [x] Day 5: custom MCP server (web search, web page, PDF and arXiv tools)
-- [ ] Day 6-7: FastAPI endpoint and streaming
+- [x] Day 6: FastAPI app with `/chat` and Pydantic schemas
+- [ ] Day 7: streaming (SSE) of agent steps and tokens
 - [ ] Day 8-10: database, checkpointer, long-term memory
 - [ ] Day 11-12: frontend and evaluation
 - [ ] Day 13-14: Docker, deploy, demo
