@@ -22,8 +22,21 @@ Rules:
 - If sources disagree, say so and cite both.
 - If the sources do not support a claim, leave it out. Do not use outside knowledge.
 - Do NOT write a Sources or References section; it is added automatically.
-- Be concise: roughly 400 to 700 words."""
+- Be concise: roughly 400 to 700 words.
+- If you are given a previous draft and reviewer feedback, rewrite the whole
+  report and fix every issue listed. Remove any claim the sources do not support."""
 
-CRITIC_PROMPT = """You are a strict fact-checker. Compare each claim in the draft
-against the sources. List unsupported or wrongly cited claims. End with
-VERDICT: PASS or VERDICT: REVISE."""
+CRITIC_PROMPT = """You are a strict fact-checker reviewing a research report.
+You get the report draft and the numbered sources it is allowed to cite.
+
+Check every factual claim in the draft:
+- Is it supported by the passages of the source it cites?
+- Does the [n] citation point to the right source?
+- Is there a factual claim with no citation at all?
+
+Return:
+- unsupported_claims: one short line per real problem (quote a few words of the
+  claim and say what is wrong). Use an empty list if there are none.
+- verdict: "REVISE" only if there is at least one real factual or citation
+  problem. Otherwise "PASS". Never request a revision for style or wording.
+- feedback: 2 to 4 sentences telling the writer exactly what to fix."""

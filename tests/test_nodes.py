@@ -1,6 +1,7 @@
 import pytest
 
 from app.agent import nodes
+from app.agent.retry import invoke_with_retry
 from app.agent.state import initial_state
 from app.tools.fetch import FetchError
 from app.tools.search import SearchError
@@ -186,3 +187,89 @@ def test_writer_passes_critique_and_previous_draft_on_revision(monkeypatch):
 def test_writer_raises_without_sources():
     with pytest.raises(RuntimeError):
         nodes.writer(initial_state("q"))
+
+
+# ----------------------------------------------------------------- critic
+def _drafted(**extra):
+    return initial_state("q") | {"draft": "Claim A [1].", "sources": _sources(1)} | extra
+
+
+def _fake_critic(monkeypatch, **fields):
+    class LLM:
+        def with_structured_output(self, schema):
+            class S:
+                def invoke(_, m):
+                    return nodes.Critique(**fields)
+            return S()
+
+    monkeypatch.setattr("app.agent.nodes.get_llm", lambda *a, **k: LLM())
+
+
+def test_critic_revise_sets_flag_counts_round_and_builds_feedback():
+    out = nodes.critic(_drafted())
+    assert out["needs_revision"] is True and out["revision_count"] == 1
+    assert "Fix claim X." in out["critique"] and "claim X is not supported" in out["critique"]
+
+
+def test_critic_counts_rounds_cumulatively():
+    assert nodes.critic(_drafted(revision_count=1))["revision_count"] == 2
+
+
+def test_critic_pass_clears_the_revision_flag(monkeypatch):
+    _fake_critic(monkeypatch, verdict="PASS", unsupported_claims=[], feedback="all good")
+    out = nodes.critic(_drafted())
+    assert out["needs_revision"] is False and out["critique"] == ""
+
+
+def test_critic_ignores_revise_without_a_concrete_issue(monkeypatch):
+    _fake_critic(monkeypatch, verdict="REVISE", unsupported_claims=["  "], feedback="make it nicer")
+    assert nodes.critic(_drafted())["needs_revision"] is False
+
+
+def test_critic_failure_keeps_the_draft(monkeypatch):
+    class Broken:
+        def with_structured_output(self, schema):
+            class S:
+                def invoke(_, m):
+                    raise ValueError("bad schema output")
+            return S()
+
+    monkeypatch.setattr("app.agent.nodes.get_llm", lambda *a, **k: Broken())
+    out = nodes.critic(_drafted())
+    assert out["needs_revision"] is False and out["revision_count"] == 1
+
+
+# ------------------------------------------------------------------ retry
+def test_retry_recovers_from_a_transient_503():
+    calls = {"n": 0}
+
+    class Flaky:
+        def invoke(self, messages):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise RuntimeError("503 UNAVAILABLE. This model is currently experiencing high demand.")
+            return "ok"
+
+    assert invoke_with_retry(Flaky(), []) == "ok" and calls["n"] == 3
+
+
+def test_retry_gives_up_after_the_last_attempt():
+    class Down:
+        def invoke(self, messages):
+            raise RuntimeError("503 UNAVAILABLE")
+
+    with pytest.raises(RuntimeError):
+        invoke_with_retry(Down(), [], attempts=2)
+
+
+def test_retry_does_not_retry_non_transient_errors():
+    calls = {"n": 0}
+
+    class Bad:
+        def invoke(self, messages):
+            calls["n"] += 1
+            raise ValueError("invalid API key")
+
+    with pytest.raises(ValueError):
+        invoke_with_retry(Bad(), [])
+    assert calls["n"] == 1

@@ -2,12 +2,13 @@
 
 Day 2: planner (LLM) and searcher (Tavily) are real.
 Day 3: reader (page fetching + passage extraction) and writer (cited report) are real.
-critic is still a stub and gets replaced on Day 4.
+Day 4: critic (LLM fact-checker) is real, and every LLM call retries transient errors.
 """
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -16,7 +17,8 @@ from app.llm import get_llm
 from app.tools.fetch import FetchError, fetch_page
 from app.tools.search import SearchError, search_web
 
-from .prompts import PLANNER_PROMPT, WRITER_PROMPT
+from .prompts import CRITIC_PROMPT, PLANNER_PROMPT, WRITER_PROMPT
+from .retry import invoke_with_retry
 from .state import ResearchState
 
 log = logging.getLogger(__name__)
@@ -31,7 +33,7 @@ class SubQuestions(BaseModel):
 
 def planner(state: ResearchState) -> dict:
     llm = get_llm().with_structured_output(SubQuestions)
-    result = llm.invoke([("system", PLANNER_PROMPT), ("human", state["question"])])
+    result = invoke_with_retry(llm, [("system", PLANNER_PROMPT), ("human", state["question"])])
 
     # Clean up: strip, drop empties and duplicates, cap the count.
     seen, cleaned = set(), []
@@ -180,15 +182,39 @@ def writer(state: ResearchState) -> dict:
     human = f"Question: {state['question']}\n\nSources:\n{_format_sources(state['sources'])}"
     if state["critique"] and state["draft"]:
         human += f"\n\nPrevious draft:\n{state['draft']}\n\nReviewer feedback to address:\n{state['critique']}"
-    response = get_llm().invoke([("system", WRITER_PROMPT), ("human", human)])
+    response = invoke_with_retry(get_llm(), [("system", WRITER_PROMPT), ("human", human)])
     return {"draft": _finalize_report(_as_text(response.content), state["sources"])}
 
 
-# --------------------------------------------------- STUB (Day 4 replaces)
+# ----------------------------------------------------------------- critic
+class Critique(BaseModel):
+    """Structured output the critic LLM must return."""
+
+    unsupported_claims: list[str] = Field(
+        default_factory=list, description="One short line per real problem found; empty if none"
+    )
+    verdict: Literal["PASS", "REVISE"]
+    feedback: str = Field(description="2 to 4 sentences telling the writer exactly what to fix")
+
+
 def critic(state: ResearchState) -> dict:
-    # Stub always asks for a revision so the writer <-> critic loop is exercised.
-    return {
-        "critique": "stub feedback: tighten claims",
-        "needs_revision": True,
-        "revision_count": state["revision_count"] + 1,
-    }
+    """Fact-check the draft against the sources and decide whether the writer should try again."""
+    round_no = state["revision_count"] + 1
+    human = f"Draft:\n{state['draft']}\n\nSources:\n{_format_sources(state['sources'])}"
+    try:
+        llm = get_llm().with_structured_output(Critique)
+        result = invoke_with_retry(llm, [("system", CRITIC_PROMPT), ("human", human)])
+    except Exception as exc:
+        # A broken critic must not throw away a finished draft: accept it and move on.
+        log.warning("critic failed, accepting the draft as-is: %s", exc)
+        return {"critique": "", "needs_revision": False, "revision_count": round_no}
+
+    # Only loop when the critic names at least one concrete problem (no revisions for vague nitpicks).
+    claims = [c.strip() for c in result.unsupported_claims if c.strip()]
+    needs_revision = result.verdict == "REVISE" and bool(claims)
+    critique = ""
+    if needs_revision:
+        issues = "\n".join(f"- {c}" for c in claims)
+        critique = f"{result.feedback.strip()}\n{issues}".strip()
+    log.info("critic round %d: %s (%d issues)", round_no, result.verdict, len(claims))
+    return {"critique": critique, "needs_revision": needs_revision, "revision_count": round_no}

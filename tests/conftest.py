@@ -11,6 +11,13 @@ class _FakeStructured:
         self.schema = schema
 
     def invoke(self, messages):
+        if "verdict" in self.schema.model_fields:  # the critic's schema
+            # Always finds a problem, so the revise loop runs until the cap stops it.
+            return self.schema(
+                verdict="REVISE",
+                unsupported_claims=["claim X is not supported by source 1"],
+                feedback="Fix claim X.",
+            )
         return self.schema(
             sub_questions=["What is X?", "How does X work?", "What are recent developments in X?"]
         )
@@ -39,3 +46,5 @@ def fake_external_services(monkeypatch):
     monkeypatch.setattr("app.agent.nodes.get_llm", lambda *a, **k: _FakeLLM())
     monkeypatch.setattr("app.agent.nodes.search_web", _fake_search)
     monkeypatch.setattr("app.agent.nodes.fetch_page", _fake_fetch)
+    # Retry backoff must not make tests slow.
+    monkeypatch.setattr("app.agent.retry.time.sleep", lambda seconds: None)

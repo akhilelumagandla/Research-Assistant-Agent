@@ -5,7 +5,7 @@ Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
 Conversations and results are persisted so any chat can be resumed.
 
-> Status: Day 2 of 14. Planner (LLM) and searcher (Tavily) are real; reader, writer and critic are stubs.
+> Status: Day 4 of 14. The full research loop works: planner, searcher, reader, writer and critic are real, and the writer ↔ critic revise loop runs up to 2 rounds.
 
 ## Problem
 
@@ -34,8 +34,14 @@ START → planner → searcher → reader → writer → critic ──(needs rev
 | planner | Break the question into 3-5 sub-questions | `sub_questions` |
 | searcher | Run a web search per sub-question | `search_results` |
 | reader | Fetch top pages, extract relevant passages | `sources` |
-| writer | Draft a report citing only `sources` | `draft` |
-| critic | Check claims against sources, give verdict + feedback | `critique`, `needs_revision`, `revision_count` |
+| writer | Draft a report citing only `sources` (rewrites using the critic's feedback) | `draft` |
+| critic | Fact-check claims against sources, give verdict + feedback | `critique`, `needs_revision`, `revision_count` |
+
+Reliability notes:
+
+- LLM calls go through `invoke_with_retry`, which retries transient errors (503 high demand, 429 rate limits) with backoff.
+- The critic only requests a revision when it names at least one concrete problem. If the critic itself fails, the draft is accepted rather than lost.
+- Citations pointing to non-existent sources are stripped, and the Sources list is built from state, never by the LLM.
 
 Planned system (built over later days):
 
@@ -66,7 +72,7 @@ Multi-user auth, a polished UI, and anything beyond the core research loop.
 ```
 research-agent/
 ├── app/
-│   ├── agent/        # state, nodes, graph, prompts
+│   ├── agent/        # state, nodes, graph, prompts, retry
 │   ├── tools/        # search and page-fetch tools
 │   ├── api/          # FastAPI routes
 │   ├── db/           # database models and sessions
@@ -95,7 +101,7 @@ pip install -e ".[dev]"
 cp .env.example .env        # Windows: copy .env.example .env  (then add your keys)
 ```
 
-## Run the stub graph
+## Run
 
 ```bash
 pytest                                   # offline, uses fakes
@@ -107,7 +113,7 @@ python -m app.agent.graph "your question"   # live: needs API keys in .env
 - [x] Day 1: spec, repo, state, stub nodes, compiled graph
 - [x] Day 2: real planner (LLM) and searcher (Tavily)
 - [x] Day 3: reader node and citations
-- [ ] Day 4: critic and revise loop
+- [x] Day 4: critic and revise loop
 - [ ] Day 5: custom MCP server
 - [ ] Day 6-7: FastAPI endpoint and streaming
 - [ ] Day 8-10: database, checkpointer, long-term memory
