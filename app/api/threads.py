@@ -2,10 +2,14 @@
 
 Asking questions (and so adding messages) happens through /chat and /chat/stream with a
 `thread_id`; these routes only manage and read the saved history.
+
+Day 9: deleting a thread also deletes its saved agent state (checkpoints). The routes for a
+thread's unfinished run (GET/DELETE /threads/{id}/run, POST /threads/{id}/resume) live in main.py.
 """
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
+from app.agent.checkpoint import delete_checkpoints
 from app.db import crud
 from app.db.models import Message, Thread, User
 from app.db.session import get_db
@@ -94,6 +98,7 @@ def delete_thread(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> None:
-    """Delete a thread and all its messages."""
+    """Delete a thread, all its messages and its saved agent state."""
     thread = get_thread_or_404(db, user, thread_id)
     crud.delete_thread(db, thread)
+    delete_checkpoints(thread_id)

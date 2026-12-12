@@ -13,6 +13,8 @@ from app.api.main import app
 from app.db.models import Thread
 from app.db.session import SessionLocal
 
+from .conftest import BrokenGraph
+
 
 @pytest.fixture
 def client():
@@ -74,11 +76,7 @@ def test_chat_with_an_unknown_thread_is_404_and_creates_nothing(client):
 
 
 def test_a_failed_run_still_keeps_the_question(client, monkeypatch):
-    class Broken:
-        def invoke(self, state):
-            raise RuntimeError("All searches failed or returned nothing")
-
-    monkeypatch.setattr(main, "get_graph", lambda: Broken())
+    monkeypatch.setattr(main, "get_graph", lambda: BrokenGraph(RuntimeError("All searches failed or returned nothing")))
     assert client.post("/chat", json={"question": "What is X?"}).status_code == 502
     (thread,) = client.get("/threads").json()
     assert [m["role"] for m in _history(client, thread["id"])["messages"]] == ["user"]
@@ -119,11 +117,7 @@ def test_stream_with_an_unknown_thread_is_404_before_streaming(client):
 
 
 def test_stream_failure_keeps_the_question_but_saves_no_report(client, monkeypatch):
-    class Broken:
-        def stream(self, state, stream_mode=None):
-            raise RuntimeError("All searches failed or returned nothing")
-
-    monkeypatch.setattr(main, "get_graph", lambda: Broken())
+    monkeypatch.setattr(main, "get_graph", lambda: BrokenGraph(RuntimeError("All searches failed or returned nothing")))
     events = parse_sse(client.post("/chat/stream", json={"question": "What is X?"}).text)
     assert events[-1][0] == "error"
     (thread,) = client.get("/threads").json()

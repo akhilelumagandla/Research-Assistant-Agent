@@ -3,9 +3,10 @@
 A multi-step AI research agent built with **LangGraph**, **MCP** and **FastAPI**.
 Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
-Conversations and results are persisted so any chat can be resumed.
+Conversations and results are persisted so any chat can be resumed, and a run can
+pause for a human to approve the report before it is final.
 
-> Status: Day 8 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), and now saves every question and report in a database, grouped into threads (`/threads` endpoints).
+> Status: Day 9 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), saves every question and report in a database grouped into threads (`/threads` endpoints), and now saves its own progress with a LangGraph checkpointer: a run can **pause for human approval** and **resume after a failure or a server restart**.
 
 ## Problem
 
@@ -19,14 +20,16 @@ Students and developers who want a cited, trustworthy summary of a topic fast.
 
 ## Inputs and outputs
 
-- **In:** a research question (text).
-- **Out:** a Markdown report with numbered citations `[1]`, `[2]`, plus the list of sources. Either all at once (`/chat`) or streamed step by step (`/chat/stream`).
+- **In:** a research question (text), optionally with `require_approval: true`.
+- **Out:** a Markdown report with numbered citations `[1]`, `[2]`, plus the list of sources. Either all at once (`/chat`) or streamed step by step (`/chat/stream`). With approval, first a draft to approve or send back.
 
 ## Architecture
 
 ```
 START → planner → searcher → reader → writer → critic ──(needs revision and rounds < 2)──→ writer
-                                                   └──(good enough)──→ END
+                                         ▲           ├──(good enough, no approval)──→ END
+                                         │           └──(good enough, require_approval)──→ approval ──(approved)──→ END
+                                         └────────────────────(rejected by a person, with feedback)──────────┘
 ```
 
 | Node | Responsibility | Writes to state |
@@ -34,8 +37,9 @@ START → planner → searcher → reader → writer → critic ──(needs rev
 | planner | Break the question into 3-5 sub-questions | `sub_questions` |
 | searcher | Run a web search per sub-question (MCP tool `web_search`) | `search_results` |
 | reader | Fetch top pages, PDFs and arXiv papers (MCP tools), extract relevant passages | `sources` |
-| writer | Draft a report citing only `sources` (rewrites using the critic's feedback) | `draft` |
+| writer | Draft a report citing only `sources` (rewrites using the critic's or the person's feedback) | `draft` |
 | critic | Fact-check claims against sources, give verdict + feedback | `critique`, `needs_revision`, `revision_count` |
+| approval | Pause the run and wait for a person (only when `require_approval` is set) | `approval`, `human_feedback`, `human_rounds` |
 
 Reliability notes:
 
@@ -68,40 +72,45 @@ Client → FastAPI (app/api/main.py) → compiled LangGraph (built once) ⇄ MCP
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Liveness check: `{"status": "ok", "version": "..."}` |
-| `POST /chat` | Body `{"question": "...", "thread_id": "..."}` (question 3-500 chars, `thread_id` optional). Runs the whole agent, saves the question and report, and returns `thread_id`, `message_id`, `question`, `report`, `sub_questions`, `sources`, `revision_count`, `elapsed_seconds` |
-| `POST /chat/stream` | Same body. Streams progress as Server-Sent Events (see below), ending with the same data as `/chat` |
+| `POST /chat` | Body `{"question": "...", "thread_id": "...", "require_approval": false}` (question 3-500 chars; `thread_id` and `require_approval` optional). Runs the whole agent. Returns `status` (`completed` or `awaiting_approval`), `thread_id`, `message_id`, `question`, `report`, `sub_questions`, `sources`, `revision_count`, `elapsed_seconds` |
+| `POST /chat/stream` | Same body. Streams progress as Server-Sent Events (see below), ending with the same data as `/chat` (or a pause) |
 | `GET /threads` | Your threads, most recently active first (`?limit=50&offset=0`), each with its `message_count` |
 | `POST /threads` | Create an empty thread (optional body `{"title": "..."}`). Not required: `/chat` creates one when no `thread_id` is sent |
 | `GET /threads/{id}` | One thread with all its messages, oldest first (questions and reports, with sources and sub-questions) |
 | `PATCH /threads/{id}` | Rename: body `{"title": "..."}` |
-| `DELETE /threads/{id}` | Delete a thread and its messages (204) |
+| `DELETE /threads/{id}` | Delete a thread, its messages and its saved agent state (204) |
+| `GET /threads/{id}/run` | Is the thread's last run `idle`, `awaiting_approval` or `interrupted`? Includes the current draft |
+| `POST /threads/{id}/resume` | Continue an unfinished run. Paused: body `{"approved": true}` or `{"approved": false, "feedback": "..."}`. Interrupted: no body |
+| `POST /threads/{id}/resume/stream` | Same as `/resume`, streamed as Server-Sent Events |
+| `DELETE /threads/{id}/run` | Discard an unfinished run (204) |
 | `GET /docs` | Interactive Swagger UI (try `/chat` from the browser; it cannot show a live stream) |
 
-Status codes for `/chat`: `200` success, `404` unknown `thread_id`, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
+Status codes for `/chat`: `200` success (or paused for approval), `404` unknown `thread_id`, `409` the thread still has an unfinished run, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
 
 Streaming (Day 7):
 
 ```
 graph.stream(stream_mode=["updates", "messages"])      app/agent/streaming.py
-        │  "updates":  one chunk per finished node  → step_start / step_done
+        │  "updates":  one chunk per finished node  → step_start / step_done  (+ "__interrupt__" → approval_required)
         │  "messages": one chunk per LLM token      → token (writer only)
         ▼
-stream_research() yields {"event", "data"} dicts  →  _sse() formats them  →  StreamingResponse
+stream_research() / stream_resume() yield {"event", "data"} dicts  →  _sse() formats them  →  StreamingResponse
 ```
 
 | Event | Data | When |
 |---|---|---|
-| `start` | `{question, thread_id}` | the run begins |
+| `start` | `{question, thread_id}` | the run begins (or continues) |
 | `step_start` | `{node, label, round?}` | a node begins (`round` for writer and critic) |
 | `token` | `{text}` | a piece of the writer's draft, live |
-| `step_done` | `{node, label, seconds, ...}` | a node finished, plus a small summary (sub-questions, source list, critic verdict...) |
+| `step_done` | `{node, label, seconds, ...}` | a node finished, plus a small summary (sub-questions, source list, critic verdict, approval...) |
+| `approval_required` | `{question, draft, sources, revision_count, human_rounds, thread_id}` | the run paused and waits for a person: always the last event of that stream |
 | `report` | same fields as the `/chat` response (incl. `thread_id`, `message_id`) | success: always the last event |
 | `error` | `{detail}` | failure: always the last event (the HTTP status is already 200 by then) |
 
 Notes for client authors:
 
 - The `token` text is a live **preview**. The `report` event holds the final text (invalid citations removed, Sources list appended): replace the preview with it.
-- When the critic sends the draft back, a new `step_start` for `writer` arrives: clear the preview and start again.
+- When the draft is sent back (by the critic or by a person), a new `step_start` for `writer` arrives: clear the preview and start again.
 - Only the writer's tokens are streamed. The planner and critic return structured output, which is not meant to be read token by token.
 - Browsers' `EventSource` only supports GET, so a web client uses `fetch()` with a streamed response body (the Streamlit client on Day 11 will use `httpx`).
 
@@ -112,25 +121,41 @@ User 1 ──< Thread 1 ──< Message          app/db/models.py (SQLAlchemy 2.
 users        threads      messages
 ```
 
-- `POST /chat` and `POST /chat/stream` save the **question** before the agent runs and the **report** when it finishes. A failed run keeps its question (so the history shows what was asked); a report that cannot be saved is logged but still returned.
+- `POST /chat` and `POST /chat/stream` save the **question** before the agent runs and the **report** when it finishes. A failed run keeps its question (so the history shows what was asked); a report that cannot be saved is logged but still returned. A *draft* waiting for approval is not chat history: the report is saved when it is approved.
 - An assistant message stores the report text in `content` and the extras (sources, sub-questions, critic rounds, timing) in a JSON `meta` column, so reopening a chat shows everything again.
 - Thread ids are random UUIDs. A thread is always looked up through its owner: another user's thread answers `404`, exactly like a missing one.
 - **Who is the user?** There is no login (non-goal). Send an `X-User: <name>` header to keep separate histories; without it everything belongs to the `default` user. This separates histories, it is not security.
 - The database is `DATABASE_URL` (SQLite file `research.db` by default). Tables are created at API startup (`init_db()`); migrations with Alembic are not set up. After changing a model, delete `research.db` in development.
-- A thread does not yet change the agent's behaviour: each question is researched on its own. Resuming agent state and using earlier messages comes with the checkpointer (Day 9) and long-term memory (Day 10).
+
+Checkpointer, human approval and resuming (Day 9):
+
+```
+every finished step ──save──▶ checkpoint (SQLite file checkpoints.db), keyed by thread_id = the chat thread's id
+                                  │
+   server crash / restart ────────┤  GET /threads/{id}/run → "interrupted"    POST /threads/{id}/resume (no body)
+   interrupt() in approval node ──┘  GET /threads/{id}/run → "awaiting_approval"  POST /threads/{id}/resume {"approved": ...}
+```
+
+- **Checkpointer** (`app/agent/checkpoint.py`): LangGraph saves the whole agent state after every node. The default is a SQLite file (`CHECKPOINT_PATH`, `checkpoints.db`), separate from `research.db` because LangGraph owns its tables. `CHECKPOINT_BACKEND=memory` keeps checkpoints in RAM (the tests), `postgres` is prepared for deployment (`pip install -e ".[postgres]"`, set `CHECKPOINT_POSTGRES_URL`).
+- **Human approval** (`app/agent/approval.py`): start a run with `"require_approval": true`. After the critic is done, the `approval` node calls `interrupt()`: the run is saved and stops, nothing keeps running or waiting in memory. The response has `status: "awaiting_approval"` and the draft. Answer with `POST /threads/{id}/resume`: `{"approved": true}` makes the draft final (and saves it), `{"approved": false, "feedback": "..."}` sends it back to the writer with your feedback; the new draft goes through the critic and comes back for approval. After `MAX_HUMAN_REVISIONS` (default 3) rejections the run ends with the last draft instead of looping forever.
+- **Resuming after a failure or restart**: if a run dies halfway (a failed search, a restart, Ctrl+C), the saved state is kept. `GET /threads/{id}/run` says `interrupted` and the next step; `POST /threads/{id}/resume` with no body continues from the last finished step without repeating the earlier work (and its LLM and search costs).
+- A thread with an unfinished run refuses new questions (`409`) until the run is resumed or discarded (`DELETE /threads/{id}/run`). The question of a discarded run stays in the history; no report is saved for it.
+- `elapsed_seconds` of a resumed run only counts the resumed part.
+- A thread does not yet change the agent's behaviour: each question is researched on its own, and old checkpoints of finished runs are kept (they are removed with the thread). Using earlier messages and findings comes with long-term memory (Day 10).
 
 Planned system (built over later days):
 
 ```
 Client → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server
-                  │
+                  │                     │
+                  │                     └→ checkpointer (checkpoints.db)
                   └→ SQL database (users, threads, messages) + pgvector (long-term memory)
 ```
 
 ## Persistence
 
 - **Chat history:** every question and report is saved in the database (done, Day 8).
-- **Short-term memory (planned):** LangGraph checkpointer stores per-thread state, so chats can be resumed.
+- **Short-term memory / resumable runs:** LangGraph checkpointer stores per-thread state, so paused or interrupted runs continue where they stopped (done, Day 9).
 - **Long-term memory (planned):** vector store of past findings and preferences, retrievable across threads.
 
 ## Definition of "working"
@@ -148,13 +173,13 @@ Multi-user auth, a polished UI, and anything beyond the core research loop.
 ```
 research-agent/
 ├── app/
-│   ├── agent/        # state, nodes, graph, prompts, retry, streaming
+│   ├── agent/        # state, nodes, approval, graph, prompts, retry, streaming, checkpoint
 │   ├── tools/        # search, fetch, pdf, arxiv, MCP client and gateway
 │   ├── api/          # FastAPI app (main.py), /threads routes, dependencies, Pydantic schemas
 │   ├── db/           # SQLAlchemy models, engine/sessions, crud helpers
 │   └── config.py     # settings from environment variables
 ├── mcp_server/       # custom MCP server (web_search, fetch_webpage, read_pdf, fetch_arxiv)
-├── scripts/          # stream_cli.py: terminal client that shows live progress
+├── scripts/          # stream_cli.py: terminal client with live progress, approval and resume
 ├── evals/            # test questions and scoring
 ├── tests/
 ├── .env.example
@@ -186,6 +211,8 @@ python -m app.agent.graph "your question"   # live CLI run: needs API keys in .e
 python -m app.tools.mcp_client              # start the MCP server and list its tools
 uvicorn app.api.main:app --reload           # start the API on http://127.0.0.1:8000
 python scripts/stream_cli.py "your question"  # watch the agent work live (API must be running)
+python scripts/stream_cli.py --approve "your question"   # ... and approve or reject the draft in the terminal
+python scripts/stream_cli.py --resume <thread_id>        # continue a paused or interrupted run
 python scripts/stream_cli.py --thread <id> "a follow-up question"   # continue a saved thread
 ```
 
@@ -218,6 +245,29 @@ curl -X PATCH http://127.0.0.1:8000/threads/<thread_id> -H "Content-Type: applic
 curl -X DELETE http://127.0.0.1:8000/threads/<thread_id>
 ```
 
+Approve a report, or continue an interrupted run (Day 9):
+
+```bash
+# 1. ask with approval: the response has "status": "awaiting_approval" and the draft
+curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
+  -d '{"question": "What is the difference between bagging and boosting?", "require_approval": true}'
+
+# 2. look at the unfinished run (also works after restarting the server)
+curl http://127.0.0.1:8000/threads/<thread_id>/run
+
+# 3a. approve it: the report is saved in the thread
+curl -X POST http://127.0.0.1:8000/threads/<thread_id>/resume -H "Content-Type: application/json" -d '{"approved": true}'
+# 3b. or send it back with feedback: a new draft comes back for approval
+curl -X POST http://127.0.0.1:8000/threads/<thread_id>/resume -H "Content-Type: application/json" \
+  -d '{"approved": false, "feedback": "Add a section on stacking and shorten the summary"}'
+
+# A run that failed or was stopped: continue it (no body), or throw it away
+curl -X POST http://127.0.0.1:8000/threads/<thread_id>/resume
+curl -X DELETE http://127.0.0.1:8000/threads/<thread_id>/run
+```
+
+A failed `/chat` returns an error without a thread id: find the thread with `GET /threads` (most recent first).
+
 ## Roadmap
 
 - [x] Day 1: spec, repo, state, stub nodes, compiled graph
@@ -228,6 +278,7 @@ curl -X DELETE http://127.0.0.1:8000/threads/<thread_id>
 - [x] Day 6: FastAPI app with `/chat` and Pydantic schemas
 - [x] Day 7: streaming (SSE) of agent steps and tokens
 - [x] Day 8: database (users, threads, messages) and `/threads` endpoints
-- [ ] Day 9-10: checkpointer (resume runs), long-term memory
+- [x] Day 9: LangGraph checkpointer, human approval before the final report, resumable runs
+- [ ] Day 10: long-term memory (pgvector)
 - [ ] Day 11-12: frontend and evaluation
 - [ ] Day 13-14: Docker, deploy, demo

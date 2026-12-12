@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     max_pdf_bytes: int = 15_000_000
     mcp_server_log_level: str = "WARNING"  # INFO shows every tool call the server handles
 
+    # Day 9: checkpointer (saves the agent's state after every step) and human approval
+    checkpoint_backend: str = "sqlite"  # "sqlite" | "memory" (tests) | "postgres" (needs the postgres extra)
+    checkpoint_path: str = "checkpoints.db"  # SQLite file used when checkpoint_backend == "sqlite"
+    checkpoint_postgres_url: str = ""  # e.g. postgresql://user:pass@localhost:5432/research
+    max_human_revisions: int = 3  # how many times a person may reject a draft before the run just ends
+
     llm_model: str = "gemini-3.8-flash"
     fetch_user_agent: str = "ResearchAssistantBot/0.1 (+https://github.com/akhilelumagandla/Research-Assistant-Agent) httpx"
 

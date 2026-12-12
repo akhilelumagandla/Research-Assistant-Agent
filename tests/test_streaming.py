@@ -1,4 +1,5 @@
 """Day 7 tests: the event generator (app/agent/streaming.py) and POST /chat/stream.
+(Day 9 adds tests for pausing and resuming in tests/test_approval.py.)
 
 Everything runs on the fakes from conftest.py, so it is offline and fast.
 The default fake LLM is not a real chat model, so it emits no tokens; the token tests
@@ -16,7 +17,7 @@ from app.api import main
 from app.api.main import app
 from app.tools.search import SearchError
 
-from .conftest import _FakeLLM
+from .conftest import BrokenGraph, _FakeLLM
 
 
 class TokenStreamingLLM(_FakeLLM):
@@ -108,11 +109,7 @@ def test_a_known_failure_becomes_an_error_event(monkeypatch):
 
 
 def test_an_unexpected_failure_hides_its_details():
-    class Broken:
-        def stream(self, state, stream_mode=None):
-            raise KeyError("secret internal detail")
-
-    events = list(stream_research(Broken(), "q"))
+    events = list(stream_research(BrokenGraph(KeyError("secret internal detail")), "q"))
     assert events[-1] == {"event": "error", "data": {"detail": "Internal error while running the agent."}}
     assert "secret" not in json.dumps(events)
 
@@ -155,11 +152,7 @@ def test_stream_endpoint_rejects_invalid_requests_before_streaming(client, paylo
 
 
 def test_stream_endpoint_reports_failures_as_an_error_event(client, monkeypatch):
-    class Broken:
-        def stream(self, state, stream_mode=None):
-            raise RuntimeError("All searches failed or returned nothing")
-
-    monkeypatch.setattr(main, "get_graph", lambda: Broken())
+    monkeypatch.setattr(main, "get_graph", lambda: BrokenGraph(RuntimeError("All searches failed or returned nothing")))
     r = client.post("/chat/stream", json={"question": "What is X?"})
     assert r.status_code == 200  # the stream had already started
     name, data = parse_sse(r.text)[-1]

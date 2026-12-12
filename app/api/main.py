@@ -14,6 +14,16 @@ plain sync generator, which Starlette iterates in a thread pool for the same rea
 Day 8: every question and every finished report is saved in the database, inside a
 thread (see app/db/ and app/api/threads.py). The question is saved *before* the agent
 runs, the report right after it finishes.
+
+Day 9: the agent runs with a LangGraph checkpointer, using the chat thread's id as the
+checkpoint `thread_id`. That makes runs resumable:
+  * `require_approval: true` pauses the run before the report is final. The draft comes back
+    with status "awaiting_approval"; POST /threads/{id}/resume approves it or sends feedback.
+  * a run that stopped half-way (a failure, a server restart) is "interrupted"; the same
+    POST /threads/{id}/resume continues it from the last finished step.
+  * GET /threads/{id}/run tells which of the two (or neither) applies, and
+    DELETE /threads/{id}/run throws an unfinished run away.
+A report is saved in the chat history only when the run completes, never as a draft.
 """
 import json
 import logging
@@ -23,42 +33,48 @@ from functools import lru_cache
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
+from langgraph.types import Command
 from sqlalchemy.orm import Session
 
+from app.agent.checkpoint import close_checkpointer, delete_checkpoints, get_checkpointer
 from app.agent.graph import build_graph
 from app.agent.state import initial_state
-from app.agent.streaming import stream_research
+from app.agent.streaming import stream_research, stream_resume
 from app.db import crud
 from app.db.models import Thread, User
 from app.db.session import SessionLocal, get_db, init_db
 from app.tools.mcp_client import get_client
 
 from .deps import get_current_user, get_thread_or_404
-from .schemas import ChatRequest, ChatResponse, ErrorResponse, HealthResponse
+from .schemas import ApprovalDecision, ChatRequest, ChatResponse, ErrorResponse, HealthResponse, RunStatus
 from .threads import router as threads_router
 
 log = logging.getLogger(__name__)
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 
 @lru_cache
 def get_graph():
-    """Compile the LangGraph once and reuse it for every request."""
-    return build_graph()
+    """Compile the LangGraph once (with the checkpointer) and reuse it for every request."""
+    return build_graph(checkpointer=get_checkpointer())
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()  # create the tables on first start
     yield
-    # Shutdown: stop the MCP server subprocess so it is not left running.
+    # Shutdown: stop the MCP server subprocess and close the checkpoint database.
     get_client().close()
+    close_checkpointer()
 
 
 app = FastAPI(
     title="Research Assistant Agent",
-    description="Ask a research question, get a cited Markdown report. Chats are saved in threads.",
+    description=(
+        "Ask a research question, get a cited Markdown report. Chats are saved in threads, "
+        "and runs can pause for human approval and resume after a restart."
+    ),
     version=VERSION,
     lifespan=lifespan,
 )
@@ -75,6 +91,7 @@ def _prepare_thread(db: Session, user: User, request: ChatRequest) -> Thread:
     """Find (or create) the thread for this question and save the question in it."""
     if request.thread_id:
         thread = get_thread_or_404(db, user, request.thread_id)
+        _ensure_idle(thread.id)  # 409 if the thread still has a paused or interrupted run
         if thread.title == crud.DEFAULT_TITLE:  # an empty thread made by POST /threads
             thread.title = crud.title_from(request.question)
     else:
@@ -101,11 +118,97 @@ def _save_answer(thread_id: str, answer: dict) -> int | None:
         return None
 
 
+# ------------------------------------------------------- runs (Day 9)
+def _config(thread_id: str) -> dict:
+    """The chat thread's id doubles as the checkpointer's thread_id."""
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def _run_status(thread_id: str):
+    """('idle' | 'awaiting_approval' | 'interrupted', state snapshot) of a thread's agent run."""
+    snapshot = get_graph().get_state(_config(thread_id))
+    if not snapshot.next:
+        return "idle", snapshot
+    if any(task.interrupts for task in snapshot.tasks):
+        return "awaiting_approval", snapshot
+    return "interrupted", snapshot
+
+
+def _ensure_idle(thread_id: str) -> None:
+    status, _ = _run_status(thread_id)
+    if status != "idle":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This thread has an unfinished run ({status}). Continue it with POST /threads/{thread_id}/resume "
+                f"or discard it with DELETE /threads/{thread_id}/run before asking a new question."
+            ),
+        )
+
+
+def _decision(thread_id: str, body: ApprovalDecision | None) -> dict | None:
+    """What to resume with: a decision dict (paused run) or None (interrupted run). 409/400 otherwise."""
+    status, _ = _run_status(thread_id)
+    if status == "idle":
+        raise HTTPException(status_code=409, detail="This thread has no unfinished run to resume.")
+    if status == "awaiting_approval":
+        if body is None:
+            raise HTTPException(
+                status_code=400,
+                detail='This run is waiting for approval. Send {"approved": true} or {"approved": false, "feedback": "..."}.',
+            )
+        return {"approved": body.approved, "feedback": body.feedback or ""}
+    return None  # interrupted: just continue, a decision in the body is ignored
+
+
+def _answer(values: dict, elapsed: float) -> dict:
+    return {
+        "question": values["question"],
+        "report": values["draft"],
+        "sub_questions": values["sub_questions"],
+        "sources": [{"id": s["id"], "title": s["title"], "url": s["url"]} for s in values["sources"]],
+        "revision_count": values["revision_count"],
+        "elapsed_seconds": round(elapsed, 2),
+    }
+
+
+def _execute(thread_id: str, graph_input) -> ChatResponse:
+    """Run (or continue) the agent on a thread and build the response.
+
+    graph_input: a fresh initial state, Command(resume=decision) for a paused run, or None for an
+    interrupted one. A finished report is saved; a paused run returns its draft and saves nothing yet.
+    """
+    started = time.perf_counter()
+    try:
+        get_graph().invoke(graph_input, _config(thread_id))
+        status, snapshot = _run_status(thread_id)
+    except RuntimeError as exc:
+        # Expected failures raised by the nodes: all searches failed, no readable
+        # sources, missing API key... The message says what went wrong. The saved state stays,
+        # so POST /threads/{id}/resume can try again from the failed step.
+        log.warning("agent failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"The research agent could not finish: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - a real bug: log it fully, hide the details from the client
+        log.exception("unexpected error while running the agent")
+        raise HTTPException(status_code=500, detail="Internal error while running the agent.") from exc
+
+    answer = _answer(snapshot.values, time.perf_counter() - started)
+    if status == "awaiting_approval":
+        return ChatResponse(thread_id=thread_id, status="awaiting_approval", message_id=None, **answer)
+    message_id = _save_answer(thread_id, answer)
+    return ChatResponse(thread_id=thread_id, status="completed", message_id=message_id, **answer)
+
+
 # ------------------------------------------------------------------- chat
 @app.post(
     "/chat",
     response_model=ChatResponse,
-    responses={404: {"model": ErrorResponse}, 502: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    responses={
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        502: {"model": ErrorResponse},
+        500: {"model": ErrorResponse},
+    },
 )
 def chat(
     request: ChatRequest,
@@ -116,30 +219,12 @@ def chat(
 
     The question and the report are saved in a thread: pass `thread_id` to continue one,
     or leave it out to start a new thread (its id is in the response).
-    """
-    thread_id = _prepare_thread(db, user, request).id  # 404 for an unknown thread, before any agent work
-    started = time.perf_counter()
-    try:
-        state = get_graph().invoke(initial_state(request.question))
-    except RuntimeError as exc:
-        # Expected failures raised by the nodes: all searches failed, no readable
-        # sources, missing API key... The message says what went wrong.
-        log.warning("agent failed: %s", exc)
-        raise HTTPException(status_code=502, detail=f"The research agent could not finish: {exc}") from exc
-    except Exception as exc:  # noqa: BLE001 - a real bug: log it fully, hide the details from the client
-        log.exception("unexpected error in /chat")
-        raise HTTPException(status_code=500, detail="Internal error while running the agent.") from exc
 
-    answer = {
-        "question": request.question,
-        "report": state["draft"],
-        "sub_questions": state["sub_questions"],
-        "sources": [{"id": s["id"], "title": s["title"], "url": s["url"]} for s in state["sources"]],
-        "revision_count": state["revision_count"],
-        "elapsed_seconds": round(time.perf_counter() - started, 2),
-    }
-    message_id = _save_answer(thread_id, answer)
-    return ChatResponse(thread_id=thread_id, message_id=message_id, **answer)
+    With `require_approval: true` the run pauses before the report is final: the response has
+    status "awaiting_approval" and the draft; answer it with POST /threads/{thread_id}/resume.
+    """
+    thread_id = _prepare_thread(db, user, request).id  # 404/409 for a bad thread, before any agent work
+    return _execute(thread_id, initial_state(request.question, request.require_approval))
 
 
 def _sse(event: dict) -> str:
@@ -147,16 +232,39 @@ def _sse(event: dict) -> str:
     return f"event: {event['event']}\ndata: {json.dumps(event['data'], ensure_ascii=False)}\n\n"
 
 
+def _decorate(event: dict, thread_id: str) -> dict:
+    """Add the thread id (and, for a finished report, the saved message id) to an agent event."""
+    if event["event"] in ("start", "approval_required"):
+        return {"event": event["event"], "data": {**event["data"], "thread_id": thread_id}}
+    if event["event"] == "report":
+        message_id = _save_answer(thread_id, event["data"])
+        return {"event": "report", "data": {**event["data"], "thread_id": thread_id, "message_id": message_id}}
+    return event
+
+
+def _sse_response(events) -> StreamingResponse:
+    return StreamingResponse(
+        events,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # tell nginx-style proxies not to buffer the stream
+        },
+    )
+
+
 _SSE_DOC = {
     200: {
         "description": (
-            "A stream of Server-Sent Events: start, step_start, token, step_done, then "
-            "report (success) or error (failure). `start` and `report` also carry the "
-            "thread_id. Swagger UI cannot display a live stream: use scripts/stream_cli.py or curl -N."
+            "A stream of Server-Sent Events: start, step_start, token, step_done, then one of "
+            "report (success), approval_required (the run paused, waiting for a person) or error (failure). "
+            "`start`, `approval_required` and `report` also carry the thread_id. "
+            "Swagger UI cannot display a live stream: use scripts/stream_cli.py or curl -N."
         ),
         "content": {"text/event-stream": {"schema": {"type": "string"}}},
     },
     404: {"model": ErrorResponse},
+    409: {"model": ErrorResponse},
 }
 
 
@@ -168,31 +276,93 @@ def chat_stream(
 ) -> StreamingResponse:
     """Same as /chat, but streams progress as Server-Sent Events while the agent works.
 
-    Request validation (422) and an unknown thread (404) still return normal errors before
-    any streaming starts. Once the stream has begun the status is already 200, so a failure
-    arrives as an `error` event. The question is saved up front; the report is saved when
-    it is finished (if the client disconnects earlier, the report is not saved).
+    Request validation (422), an unknown thread (404) and a thread with an unfinished run (409)
+    still return normal errors before any streaming starts. Once the stream has begun the status
+    is already 200, so a failure arrives as an `error` event. The question is saved up front; the
+    report is saved when it is finished (if the client disconnects earlier, the report is not saved).
     """
     graph = get_graph()
     thread_id = _prepare_thread(db, user, request).id
 
     def events():
-        for event in stream_research(graph, request.question):
-            if event["event"] == "start":
-                event = {"event": "start", "data": {**event["data"], "thread_id": thread_id}}
-            elif event["event"] == "report":
-                message_id = _save_answer(thread_id, event["data"])
-                event = {
-                    "event": "report",
-                    "data": {**event["data"], "thread_id": thread_id, "message_id": message_id},
-                }
-            yield _sse(event)
+        for event in stream_research(graph, request.question, _config(thread_id), request.require_approval):
+            yield _sse(_decorate(event, thread_id))
 
-    return StreamingResponse(
-        events(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # tell nginx-style proxies not to buffer the stream
-        },
+    return _sse_response(events())
+
+
+# ------------------------------------------------- unfinished runs (Day 9)
+_RUN_ERRORS = {404: {"model": ErrorResponse}, 400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}}
+
+
+@app.get("/threads/{thread_id}/run", response_model=RunStatus, responses={404: {"model": ErrorResponse}}, tags=["threads"])
+def read_run(
+    thread_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RunStatus:
+    """Is this thread's last run finished, waiting for approval, or interrupted? Includes the current draft."""
+    get_thread_or_404(db, user, thread_id)
+    status, snapshot = _run_status(thread_id)
+    if status == "idle":
+        return RunStatus(thread_id=thread_id, status="idle")
+    values = snapshot.values
+    return RunStatus(
+        thread_id=thread_id,
+        status=status,
+        next=list(snapshot.next),
+        question=values.get("question"),
+        draft=values.get("draft", ""),
+        sources=[{"id": s["id"], "title": s["title"], "url": s["url"]} for s in values.get("sources", [])],
+        revision_count=values.get("revision_count"),
     )
+
+
+@app.post("/threads/{thread_id}/resume", response_model=ChatResponse, responses={**_RUN_ERRORS, 502: {"model": ErrorResponse}}, tags=["threads"])
+def resume_run(
+    thread_id: str,
+    body: ApprovalDecision | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ChatResponse:
+    """Continue this thread's unfinished run.
+
+    * Paused for approval: send {"approved": true} to accept the draft, or
+      {"approved": false, "feedback": "..."} to have it rewritten (it then comes back for approval again).
+    * Interrupted (a failure or a restart): send no body; the run continues from the last finished step.
+    """
+    get_thread_or_404(db, user, thread_id)
+    decision = _decision(thread_id, body)
+    return _execute(thread_id, Command(resume=decision) if decision is not None else None)
+
+
+@app.post("/threads/{thread_id}/resume/stream", responses=_SSE_DOC, tags=["threads"])
+def resume_run_stream(
+    thread_id: str,
+    body: ApprovalDecision | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Same as POST /threads/{id}/resume, but streams the continued run as Server-Sent Events."""
+    get_thread_or_404(db, user, thread_id)
+    decision = _decision(thread_id, body)
+    graph = get_graph()
+
+    def events():
+        for event in stream_resume(graph, _config(thread_id), decision):
+            yield _sse(_decorate(event, thread_id))
+
+    return _sse_response(events())
+
+
+@app.delete("/threads/{thread_id}/run", status_code=204, responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}}, tags=["threads"])
+def discard_run(
+    thread_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    """Throw away a paused or interrupted run (its question stays in the history; no report is saved)."""
+    get_thread_or_404(db, user, thread_id)
+    if _run_status(thread_id)[0] == "idle":
+        raise HTTPException(status_code=409, detail="This thread has no unfinished run to discard.")
+    delete_checkpoints(thread_id)

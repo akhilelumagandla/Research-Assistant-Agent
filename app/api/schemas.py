@@ -4,6 +4,7 @@ Pydantic validates every request before our code runs (bad input gets an automat
 422 error) and turns every response into JSON. They also generate the /docs page.
 """
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -19,6 +20,13 @@ class ChatRequest(BaseModel):
         default=None,
         max_length=64,
         description="Continue this thread. Leave empty to start a new one (its id comes back in the response).",
+    )
+    require_approval: bool = Field(
+        default=False,
+        description=(
+            "If true, the run pauses before the report is final and waits for a person to approve it "
+            "or send feedback (see POST /threads/{id}/resume). Default: false."
+        ),
     )
 
     @field_validator("question")
@@ -40,7 +48,16 @@ class SourceOut(BaseModel):
 
 class ChatResponse(BaseModel):
     thread_id: str = Field(description="The thread this question and report were saved to.")
-    message_id: int | None = Field(default=None, description="Id of the saved report message (null if saving failed).")
+    status: Literal["completed", "awaiting_approval"] = Field(
+        default="completed",
+        description=(
+            "completed: the report is final and saved. awaiting_approval: `report` is only a DRAFT, "
+            "the run is paused and nothing is saved yet; answer with POST /threads/{id}/resume."
+        ),
+    )
+    message_id: int | None = Field(
+        default=None, description="Id of the saved report message (null if saving failed or the run is paused)."
+    )
     question: str
     report: str = Field(description="Markdown report with [n] citations and a Sources list.")
     sub_questions: list[str]
@@ -56,6 +73,41 @@ class HealthResponse(BaseModel):
 
 class ErrorResponse(BaseModel):
     detail: str
+
+
+# ------------------------------------------------------------ approval (Day 9)
+class ApprovalDecision(BaseModel):
+    """A person's answer to a paused run."""
+
+    approved: bool = Field(description="true: accept the draft as the final report. false: send it back to the writer.")
+    feedback: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="Used when approved is false: what the writer should fix. Optional.",
+    )
+
+    @field_validator("feedback")
+    @classmethod
+    def _strip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
+class RunStatus(BaseModel):
+    thread_id: str
+    status: Literal["idle", "awaiting_approval", "interrupted"] = Field(
+        description=(
+            "idle: nothing unfinished. awaiting_approval: paused, waiting for a decision. "
+            "interrupted: stopped half-way (a failure or a restart); POST /threads/{id}/resume continues it."
+        )
+    )
+    next: list[str] = Field(default=[], description="The step(s) that run next when the run continues.")
+    # The fields below are only filled when status is not idle.
+    question: str | None = None
+    draft: str | None = Field(default=None, description="The current draft (empty if the writer has not run yet).")
+    sources: list[SourceOut] = []
+    revision_count: int | None = None
 
 
 # ---------------------------------------------------------------- threads (Day 8)

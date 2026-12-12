@@ -5,6 +5,8 @@ from fastapi.testclient import TestClient
 from app.api import main
 from app.api.main import app
 
+from .conftest import BrokenGraph
+
 
 @pytest.fixture
 def client():
@@ -23,6 +25,7 @@ def test_chat_returns_a_cited_report(client):
     assert r.status_code == 200
     body = r.json()
     assert body["question"] == "What is X?"
+    assert body["status"] == "completed"
     assert body["report"].startswith("# Report")
     assert "## Sources" in body["report"]
     assert len(body["sources"]) == 3
@@ -44,11 +47,7 @@ def test_chat_rejects_invalid_requests(client, payload):
 
 
 def _broken_graph(error):
-    class Broken:
-        def invoke(self, state):
-            raise error
-
-    return lambda: Broken()
+    return lambda: BrokenGraph(error)
 
 
 def test_chat_returns_502_when_the_agent_fails_in_a_known_way(client, monkeypatch):

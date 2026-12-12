@@ -1,17 +1,20 @@
-"""Watch the agent work, live, from the terminal (Day 7 client, threads added on Day 8).
+"""Watch the agent work, live, from the terminal (Day 7 client; threads Day 8; approval and resume Day 9).
 
 Start the API first:   uvicorn app.api.main:app --reload
 Then, in another terminal:
 
     python scripts/stream_cli.py "What is the difference between bagging and boosting?"
+    python scripts/stream_cli.py --approve "..."          # pause for your approval before the report is final
     python scripts/stream_cli.py --thread <thread_id> "And what about stacking?"   # continue a chat
-    python scripts/stream_cli.py --user akhil "..."                                 # act as another user
+    python scripts/stream_cli.py --resume <thread_id>     # continue a paused or interrupted run
+    python scripts/stream_cli.py --user akhil "..."       # act as another user
 
 Set API_URL to point at another host (default http://127.0.0.1:8000).
 
 It reads the Server-Sent Events from POST /chat/stream and prints:
   - one line when each step starts and finishes,
   - the writer's draft as it is being generated (live preview),
+  - when the run pauses for approval: the draft, and a prompt to approve it or send feedback,
   - the final report (with cleaned citations and the Sources list) at the end,
   - the thread id, so you can continue the conversation or read it at GET /threads/<id>.
 """
@@ -50,7 +53,56 @@ def _detail(data: dict) -> str:
         return f"{data['draft_chars']} characters"
     if node == "critic":
         return "needs revision" if data["needs_revision"] else "approved"
+    if node == "approval":
+        return data["approval"]
     return ""
+
+
+def run_stream(client: httpx.Client, path: str, payload: dict | None) -> tuple[str, dict]:
+    """Stream one request and print it. Returns (outcome, data): outcome is 'done', 'paused' or 'error'.
+    For 'paused', data is the approval_required event (it includes thread_id)."""
+    with client.stream("POST", f"{API_URL}{path}", json=payload) as resp:
+        if resp.status_code != 200:
+            resp.read()
+            print(f"Request failed ({resp.status_code}): {resp.text}")
+            return "error", {}
+        for event, data in parse_sse(resp.iter_lines()):
+            if event == "start":
+                print(f"Thread: {data['thread_id']}\n")
+            elif event == "step_start":
+                suffix = f" (round {data['round']})" if "round" in data else ""
+                print(f"> {data['label']}{suffix}...")
+            elif event == "token":
+                print(data["text"], end="", flush=True)
+            elif event == "step_done":
+                print(f"\n  done in {data['seconds']}s: {_detail(data)}")
+            elif event == "approval_required":
+                print("\n" + "=" * 70 + "\nDRAFT WAITING FOR YOUR APPROVAL\n" + "=" * 70)
+                print(data["draft"])
+                print(f"\n({data['revision_count']} critic rounds so far, {data['human_rounds']} rejections by you)")
+                return "paused", data
+            elif event == "report":
+                print("\n" + "=" * 70 + "\nFINAL REPORT\n" + "=" * 70)
+                print(data["report"])
+                print(f"\n({data['revision_count']} critic rounds, {data['elapsed_seconds']}s total)")
+                saved = "saved" if data.get("message_id") else "NOT saved"
+                print(f"Report {saved} in thread {data['thread_id']}")
+                return "done", data
+            elif event == "error":
+                print(f"\nERROR: {data['detail']}")
+                return "error", data
+    return "error", {}
+
+
+def ask_decision() -> dict:
+    """Ask the person at the terminal to approve the draft or send it back with feedback."""
+    while True:
+        answer = input("\nApprove this report? [y = approve / n = send back with feedback]: ").strip().lower()
+        if answer in ("y", "yes"):
+            return {"approved": True}
+        if answer in ("n", "no"):
+            feedback = input("What should the writer fix? (Enter to skip): ").strip()
+            return {"approved": False, "feedback": feedback or None}
 
 
 def main() -> int:
@@ -61,46 +113,44 @@ def main() -> int:
     parser.add_argument("question", nargs="*", help="the research question")
     parser.add_argument("--thread", help="continue this thread id instead of starting a new one")
     parser.add_argument("--user", help="username sent as the X-User header")
+    parser.add_argument("--approve", action="store_true", help="pause for your approval before the report is final")
+    parser.add_argument("--resume", metavar="THREAD_ID", help="continue this thread's paused or interrupted run")
     args = parser.parse_args()
 
-    question = " ".join(args.question) or "What is the difference between bagging and boosting?"
-    payload = {"question": question}
-    if args.thread:
-        payload["thread_id"] = args.thread
     headers = {"X-User": args.user} if args.user else {}
-    print(f"Question: {question}\n")
-
     timeout = httpx.Timeout(None, connect=10)  # steps can be silent for a while: no read timeout
+
+    if args.resume:
+        thread_id = args.resume
+        path, payload = f"/threads/{thread_id}/resume/stream", None
+        print(f"Resuming thread {thread_id}\n")
+    else:
+        question = " ".join(args.question) or "What is the difference between bagging and boosting?"
+        thread_id = args.thread
+        path, payload = "/chat/stream", {"question": question, "require_approval": args.approve}
+        if args.thread:
+            payload["thread_id"] = args.thread
+        print(f"Question: {question}\n")
+
     try:
         with httpx.Client(timeout=timeout, headers=headers) as client:
-            with client.stream("POST", f"{API_URL}/chat/stream", json=payload) as resp:
-                if resp.status_code != 200:
-                    resp.read()
-                    print(f"Request failed ({resp.status_code}): {resp.text}")
+            while True:
+                outcome, data = run_stream(client, path, payload)
+                if outcome == "error":
                     return 1
-                for event, data in parse_sse(resp.iter_lines()):
-                    if event == "start":
-                        print(f"Thread: {data['thread_id']}\n")
-                    elif event == "step_start":
-                        suffix = f" (round {data['round']})" if "round" in data else ""
-                        print(f"> {data['label']}{suffix}...")
-                    elif event == "token":
-                        print(data["text"], end="", flush=True)
-                    elif event == "step_done":
-                        print(f"\n  done in {data['seconds']}s: {_detail(data)}")
-                    elif event == "report":
-                        print("\n" + "=" * 70 + "\nFINAL REPORT\n" + "=" * 70)
-                        print(data["report"])
-                        print(f"\n({data['revision_count']} critic rounds, {data['elapsed_seconds']}s total)")
-                        saved = "saved" if data.get("message_id") else "NOT saved"
-                        print(f"Report {saved} in thread {data['thread_id']}")
-                    elif event == "error":
-                        print(f"\nERROR: {data['detail']}")
-                        return 1
+                if outcome == "done":
+                    return 0
+                # paused: ask the person, then continue the same run
+                thread_id = data["thread_id"]
+                path, payload = f"/threads/{thread_id}/resume/stream", ask_decision()
+                print()
     except httpx.ConnectError:
         print(f"Could not connect to {API_URL}. Is the API running? (uvicorn app.api.main:app --reload)")
         return 1
-    return 0
+    except KeyboardInterrupt:
+        if thread_id:
+            print(f"\nStopped. The run is saved: python scripts/stream_cli.py --resume {thread_id}")
+        return 130
 
 
 if __name__ == "__main__":
