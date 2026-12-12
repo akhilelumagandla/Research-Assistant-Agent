@@ -18,6 +18,7 @@ dependencies = [
     "trafilatura",
     "mcp>=1.2,<3",
     "pypdf>=4",
+    "sqlalchemy>=2.0",
 ]
 
 [project.optional-dependencies]

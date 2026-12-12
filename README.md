@@ -5,7 +5,7 @@ Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
 Conversations and results are persisted so any chat can be resumed.
 
-> Status: Day 7 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), and can now stream live progress (steps and the writer's tokens) with Server-Sent Events (`POST /chat/stream`).
+> Status: Day 8 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), and now saves every question and report in a database, grouped into threads (`/threads` endpoints).
 
 ## Problem
 
@@ -68,11 +68,16 @@ Client → FastAPI (app/api/main.py) → compiled LangGraph (built once) ⇄ MCP
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Liveness check: `{"status": "ok", "version": "..."}` |
-| `POST /chat` | Body `{"question": "..."}` (3-500 chars). Runs the whole agent and returns `question`, `report`, `sub_questions`, `sources`, `revision_count`, `elapsed_seconds` |
+| `POST /chat` | Body `{"question": "...", "thread_id": "..."}` (question 3-500 chars, `thread_id` optional). Runs the whole agent, saves the question and report, and returns `thread_id`, `message_id`, `question`, `report`, `sub_questions`, `sources`, `revision_count`, `elapsed_seconds` |
 | `POST /chat/stream` | Same body. Streams progress as Server-Sent Events (see below), ending with the same data as `/chat` |
+| `GET /threads` | Your threads, most recently active first (`?limit=50&offset=0`), each with its `message_count` |
+| `POST /threads` | Create an empty thread (optional body `{"title": "..."}`). Not required: `/chat` creates one when no `thread_id` is sent |
+| `GET /threads/{id}` | One thread with all its messages, oldest first (questions and reports, with sources and sub-questions) |
+| `PATCH /threads/{id}` | Rename: body `{"title": "..."}` |
+| `DELETE /threads/{id}` | Delete a thread and its messages (204) |
 | `GET /docs` | Interactive Swagger UI (try `/chat` from the browser; it cannot show a live stream) |
 
-Status codes for `/chat`: `200` success, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
+Status codes for `/chat`: `200` success, `404` unknown `thread_id`, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
 
 Streaming (Day 7):
 
@@ -86,11 +91,11 @@ stream_research() yields {"event", "data"} dicts  →  _sse() formats them  → 
 
 | Event | Data | When |
 |---|---|---|
-| `start` | `{question}` | the run begins |
+| `start` | `{question, thread_id}` | the run begins |
 | `step_start` | `{node, label, round?}` | a node begins (`round` for writer and critic) |
 | `token` | `{text}` | a piece of the writer's draft, live |
 | `step_done` | `{node, label, seconds, ...}` | a node finished, plus a small summary (sub-questions, source list, critic verdict...) |
-| `report` | same fields as the `/chat` response | success: always the last event |
+| `report` | same fields as the `/chat` response (incl. `thread_id`, `message_id`) | success: always the last event |
 | `error` | `{detail}` | failure: always the last event (the HTTP status is already 200 by then) |
 
 Notes for client authors:
@@ -100,19 +105,33 @@ Notes for client authors:
 - Only the writer's tokens are streamed. The planner and critic return structured output, which is not meant to be read token by token.
 - Browsers' `EventSource` only supports GET, so a web client uses `fetch()` with a streamed response body (the Streamlit client on Day 11 will use `httpx`).
 
+Chat history (Day 8):
+
+```
+User 1 ──< Thread 1 ──< Message          app/db/models.py (SQLAlchemy 2.0)
+users        threads      messages
+```
+
+- `POST /chat` and `POST /chat/stream` save the **question** before the agent runs and the **report** when it finishes. A failed run keeps its question (so the history shows what was asked); a report that cannot be saved is logged but still returned.
+- An assistant message stores the report text in `content` and the extras (sources, sub-questions, critic rounds, timing) in a JSON `meta` column, so reopening a chat shows everything again.
+- Thread ids are random UUIDs. A thread is always looked up through its owner: another user's thread answers `404`, exactly like a missing one.
+- **Who is the user?** There is no login (non-goal). Send an `X-User: <name>` header to keep separate histories; without it everything belongs to the `default` user. This separates histories, it is not security.
+- The database is `DATABASE_URL` (SQLite file `research.db` by default). Tables are created at API startup (`init_db()`); migrations with Alembic are not set up. After changing a model, delete `research.db` in development.
+- A thread does not yet change the agent's behaviour: each question is researched on its own. Resuming agent state and using earlier messages comes with the checkpointer (Day 9) and long-term memory (Day 10).
+
 Planned system (built over later days):
 
 ```
 Client → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server
                   │
-                  └→ PostgreSQL (users, threads, messages) + pgvector (long-term memory)
+                  └→ SQL database (users, threads, messages) + pgvector (long-term memory)
 ```
 
-## Persistence (planned)
+## Persistence
 
-- **Short-term memory:** LangGraph checkpointer stores per-thread state, so chats can be resumed.
-- **Long-term memory:** vector store of past findings and preferences, retrievable across threads.
-- **Chat history:** every message saved in PostgreSQL.
+- **Chat history:** every question and report is saved in the database (done, Day 8).
+- **Short-term memory (planned):** LangGraph checkpointer stores per-thread state, so chats can be resumed.
+- **Long-term memory (planned):** vector store of past findings and preferences, retrievable across threads.
 
 ## Definition of "working"
 
@@ -131,8 +150,8 @@ research-agent/
 ├── app/
 │   ├── agent/        # state, nodes, graph, prompts, retry, streaming
 │   ├── tools/        # search, fetch, pdf, arxiv, MCP client and gateway
-│   ├── api/          # FastAPI app (main.py) and Pydantic schemas (schemas.py)
-│   ├── db/           # database models and sessions
+│   ├── api/          # FastAPI app (main.py), /threads routes, dependencies, Pydantic schemas
+│   ├── db/           # SQLAlchemy models, engine/sessions, crud helpers
 │   └── config.py     # settings from environment variables
 ├── mcp_server/       # custom MCP server (web_search, fetch_webpage, read_pdf, fetch_arxiv)
 ├── scripts/          # stream_cli.py: terminal client that shows live progress
@@ -167,6 +186,7 @@ python -m app.agent.graph "your question"   # live CLI run: needs API keys in .e
 python -m app.tools.mcp_client              # start the MCP server and list its tools
 uvicorn app.api.main:app --reload           # start the API on http://127.0.0.1:8000
 python scripts/stream_cli.py "your question"  # watch the agent work live (API must be running)
+python scripts/stream_cli.py --thread <id> "a follow-up question"   # continue a saved thread
 ```
 
 Call the API (Windows PowerShell):
@@ -189,6 +209,15 @@ curl -N -X POST http://127.0.0.1:8000/chat/stream -H "Content-Type: application/
 Easiest for `/chat`: open http://127.0.0.1:8000/docs, expand `POST /chat`, click "Try it out".
 For `/chat/stream`, use `scripts/stream_cli.py` or curl.
 
+Read the saved history (the `thread_id` comes from any `/chat` response):
+
+```bash
+curl http://127.0.0.1:8000/threads
+curl http://127.0.0.1:8000/threads/<thread_id>
+curl -X PATCH http://127.0.0.1:8000/threads/<thread_id> -H "Content-Type: application/json" -d '{"title": "Ensembles"}'
+curl -X DELETE http://127.0.0.1:8000/threads/<thread_id>
+```
+
 ## Roadmap
 
 - [x] Day 1: spec, repo, state, stub nodes, compiled graph
@@ -198,6 +227,7 @@ For `/chat/stream`, use `scripts/stream_cli.py` or curl.
 - [x] Day 5: custom MCP server (web search, web page, PDF and arXiv tools)
 - [x] Day 6: FastAPI app with `/chat` and Pydantic schemas
 - [x] Day 7: streaming (SSE) of agent steps and tokens
-- [ ] Day 8-10: database, checkpointer, long-term memory
+- [x] Day 8: database (users, threads, messages) and `/threads` endpoints
+- [ ] Day 9-10: checkpointer (resume runs), long-term memory
 - [ ] Day 11-12: frontend and evaluation
 - [ ] Day 13-14: Docker, deploy, demo

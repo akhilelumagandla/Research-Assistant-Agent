@@ -1,9 +1,16 @@
 """Shared test setup: fake the LLM, the search API and page fetching so tests
-are fast, free and offline. Every test gets these fakes automatically."""
+are fast, free and offline. Every test gets these fakes automatically.
+
+Day 8: every test also gets its own empty in-memory database, so tests never touch
+research.db and never see each other's data."""
 import hashlib
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.pool import StaticPool
+
+from app.db import session as db_session
+from app.db.models import Base
 
 
 class _FakeStructured:
@@ -48,3 +55,17 @@ def fake_external_services(monkeypatch):
     monkeypatch.setattr("app.agent.nodes.fetch_page", _fake_fetch)
     # Retry backoff must not make tests slow.
     monkeypatch.setattr("app.agent.retry.time.sleep", lambda seconds: None)
+
+
+@pytest.fixture(autouse=True)
+def isolated_database(monkeypatch):
+    """A fresh in-memory SQLite database per test. StaticPool keeps one shared connection,
+    which the API's worker threads need (a plain in-memory database exists per connection)."""
+    engine = db_session.make_engine("sqlite://", poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    original_engine = db_session.engine
+    monkeypatch.setattr(db_session, "engine", engine)  # init_db() uses this
+    db_session.SessionLocal.configure(bind=engine)  # every session in the app uses this
+    yield engine
+    db_session.SessionLocal.configure(bind=original_engine)
+    engine.dispose()
