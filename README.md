@@ -5,7 +5,7 @@ Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
 Conversations and results are persisted so any chat can be resumed.
 
-> Status: Day 6 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, and is now served over HTTP by a FastAPI app (`POST /chat`).
+> Status: Day 7 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), and can now stream live progress (steps and the writer's tokens) with Server-Sent Events (`POST /chat/stream`).
 
 ## Problem
 
@@ -20,7 +20,7 @@ Students and developers who want a cited, trustworthy summary of a topic fast.
 ## Inputs and outputs
 
 - **In:** a research question (text).
-- **Out:** a Markdown report with numbered citations `[1]`, `[2]`, plus the list of sources. Streaming step by step arrives on Day 7.
+- **Out:** a Markdown report with numbered citations `[1]`, `[2]`, plus the list of sources. Either all at once (`/chat`) or streamed step by step (`/chat/stream`).
 
 ## Architecture
 
@@ -69,9 +69,36 @@ Client → FastAPI (app/api/main.py) → compiled LangGraph (built once) ⇄ MCP
 |---|---|
 | `GET /health` | Liveness check: `{"status": "ok", "version": "..."}` |
 | `POST /chat` | Body `{"question": "..."}` (3-500 chars). Runs the whole agent and returns `question`, `report`, `sub_questions`, `sources`, `revision_count`, `elapsed_seconds` |
-| `GET /docs` | Interactive Swagger UI (try `/chat` from the browser) |
+| `POST /chat/stream` | Same body. Streams progress as Server-Sent Events (see below), ending with the same data as `/chat` |
+| `GET /docs` | Interactive Swagger UI (try `/chat` from the browser; it cannot show a live stream) |
 
-Status codes: `200` success, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A `/chat` call takes roughly 30-120 seconds because it runs the full loop.
+Status codes for `/chat`: `200` success, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
+
+Streaming (Day 7):
+
+```
+graph.stream(stream_mode=["updates", "messages"])      app/agent/streaming.py
+        │  "updates":  one chunk per finished node  → step_start / step_done
+        │  "messages": one chunk per LLM token      → token (writer only)
+        ▼
+stream_research() yields {"event", "data"} dicts  →  _sse() formats them  →  StreamingResponse
+```
+
+| Event | Data | When |
+|---|---|---|
+| `start` | `{question}` | the run begins |
+| `step_start` | `{node, label, round?}` | a node begins (`round` for writer and critic) |
+| `token` | `{text}` | a piece of the writer's draft, live |
+| `step_done` | `{node, label, seconds, ...}` | a node finished, plus a small summary (sub-questions, source list, critic verdict...) |
+| `report` | same fields as the `/chat` response | success: always the last event |
+| `error` | `{detail}` | failure: always the last event (the HTTP status is already 200 by then) |
+
+Notes for client authors:
+
+- The `token` text is a live **preview**. The `report` event holds the final text (invalid citations removed, Sources list appended): replace the preview with it.
+- When the critic sends the draft back, a new `step_start` for `writer` arrives: clear the preview and start again.
+- Only the writer's tokens are streamed. The planner and critic return structured output, which is not meant to be read token by token.
+- Browsers' `EventSource` only supports GET, so a web client uses `fetch()` with a streamed response body (the Streamlit client on Day 11 will use `httpx`).
 
 Planned system (built over later days):
 
@@ -102,12 +129,13 @@ Multi-user auth, a polished UI, and anything beyond the core research loop.
 ```
 research-agent/
 ├── app/
-│   ├── agent/        # state, nodes, graph, prompts, retry
+│   ├── agent/        # state, nodes, graph, prompts, retry, streaming
 │   ├── tools/        # search, fetch, pdf, arxiv, MCP client and gateway
 │   ├── api/          # FastAPI app (main.py) and Pydantic schemas (schemas.py)
 │   ├── db/           # database models and sessions
 │   └── config.py     # settings from environment variables
 ├── mcp_server/       # custom MCP server (web_search, fetch_webpage, read_pdf, fetch_arxiv)
+├── scripts/          # stream_cli.py: terminal client that shows live progress
 ├── evals/            # test questions and scoring
 ├── tests/
 ├── .env.example
@@ -138,6 +166,7 @@ pytest                                      # offline, uses fakes
 python -m app.agent.graph "your question"   # live CLI run: needs API keys in .env
 python -m app.tools.mcp_client              # start the MCP server and list its tools
 uvicorn app.api.main:app --reload           # start the API on http://127.0.0.1:8000
+python scripts/stream_cli.py "your question"  # watch the agent work live (API must be running)
 ```
 
 Call the API (Windows PowerShell):
@@ -147,14 +176,18 @@ Invoke-RestMethod -Uri http://127.0.0.1:8000/chat -Method Post -ContentType "app
   -Body '{"question": "What is the difference between bagging and boosting?"}' | ConvertTo-Json -Depth 5
 ```
 
-or with curl (macOS / Linux):
+or with curl (macOS / Linux; `-N` turns off curl's buffering so the stream shows live):
 
 ```bash
 curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
   -d '{"question": "What is the difference between bagging and boosting?"}'
+
+curl -N -X POST http://127.0.0.1:8000/chat/stream -H "Content-Type: application/json" \
+  -d '{"question": "What is the difference between bagging and boosting?"}'
 ```
 
-Easiest: open http://127.0.0.1:8000/docs, expand `POST /chat`, click "Try it out".
+Easiest for `/chat`: open http://127.0.0.1:8000/docs, expand `POST /chat`, click "Try it out".
+For `/chat/stream`, use `scripts/stream_cli.py` or curl.
 
 ## Roadmap
 
@@ -164,7 +197,7 @@ Easiest: open http://127.0.0.1:8000/docs, expand `POST /chat`, click "Try it out
 - [x] Day 4: critic and revise loop
 - [x] Day 5: custom MCP server (web search, web page, PDF and arXiv tools)
 - [x] Day 6: FastAPI app with `/chat` and Pydantic schemas
-- [ ] Day 7: streaming (SSE) of agent steps and tokens
+- [x] Day 7: streaming (SSE) of agent steps and tokens
 - [ ] Day 8-10: database, checkpointer, long-term memory
 - [ ] Day 11-12: frontend and evaluation
 - [ ] Day 13-14: Docker, deploy, demo
