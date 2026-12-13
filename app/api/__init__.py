@@ -1,1 +1,1 @@
-"""FastAPI routes: /health and /chat (Day 6). Streaming comes on Day 7, threads on Day 8."""
+"""FastAPI routes: /health and /chat (Day 6), /chat/stream (Day 7), /threads (Day 8 and 9), /memories (Day 10)."""

@@ -42,6 +42,16 @@ class Settings(BaseSettings):
     checkpoint_postgres_url: str = ""  # e.g. postgresql://user:pass@localhost:5432/research
     max_human_revisions: int = 3  # how many times a person may reject a draft before the run just ends
 
+    # Day 10: long-term memory (findings kept across threads, found again by vector similarity)
+    memory_enabled: bool = True  # False: nothing is recalled or saved
+    embedding_model: str = "gemini-embedding-001"
+    # Size of the stored vectors. Changing it later needs a new `memories` table (and re-embedding).
+    embedding_dim: int = 768
+    memory_top_k: int = 3  # how many past findings a new question can pull in
+    memory_min_score: float = 0.6  # cosine similarity (0-1); weaker matches are ignored. Tune it in the Day 12 evals
+    memory_max_age_days: int = 90  # ignore findings older than this (0 = no limit)
+    memory_max_chars: int = 4000  # text kept per finding
+
     llm_model: str = "gemini-3.8-flash"
     fetch_user_agent: str = "ResearchAssistantBot/0.1 (+https://github.com/akhilelumagandla/Research-Assistant-Agent) httpx"
 

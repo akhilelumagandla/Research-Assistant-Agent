@@ -1,0 +1,27 @@
+# Day 10: just the database (PostgreSQL with the pgvector extension) for long-term memory.
+# Day 13 extends this file with the API service for one-command startup.
+#
+#   docker compose up -d db
+#   DATABASE_URL=postgresql+psycopg://research:research@localhost:5432/research
+#
+# If port 5432 is already taken by a local PostgreSQL, change the left side of "ports" (e.g. "5433:5432")
+# and use the same port in DATABASE_URL.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: research
+      POSTGRES_PASSWORD: research
+      POSTGRES_DB: research
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U research -d research"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

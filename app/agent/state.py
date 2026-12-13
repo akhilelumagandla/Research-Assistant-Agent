@@ -5,15 +5,21 @@ Designing the state first makes every later node easy to write and test.
 
 Day 9: the state is also what the checkpointer saves after every step, so everything
 in it must be plain, serialisable data (strings, numbers, lists, dicts).
+Day 10: `user_id` says whose long-term memory to use, and `memories` holds the findings
+recalled from it.
 """
 from typing import TypedDict
 
 
-class Source(TypedDict):
+class _SourceBase(TypedDict):
     id: int               # citation number used in the report, e.g. [1]
     url: str
     title: str
     passages: list[str]   # extracted text the writer is allowed to cite
+
+
+class Source(_SourceBase, total=False):
+    from_memory: bool     # Day 10: True for a finding recalled from an earlier run (absent otherwise)
 
 
 class ResearchState(TypedDict):
@@ -31,9 +37,13 @@ class ResearchState(TypedDict):
     approval: str           # "" (not asked yet) | "approved" | "rejected"
     human_feedback: str     # what the person typed when rejecting a draft
     human_rounds: int       # how many times a person rejected a draft in this run
+    # Day 10: long-term memory
+    user_id: int | None     # whose memory to recall from; None = no memory (e.g. the plain CLI run)
+    # findings recalled for this question: {memory_id, url, title, passages, question, created_at, score}
+    memories: list[dict]
 
 
-def initial_state(question: str, require_approval: bool = False) -> ResearchState:
+def initial_state(question: str, require_approval: bool = False, user_id: int | None = None) -> ResearchState:
     """Build a clean starting state for a new research question."""
     return ResearchState(
         question=question,
@@ -48,4 +58,6 @@ def initial_state(question: str, require_approval: bool = False) -> ResearchStat
         approval="",
         human_feedback="",
         human_rounds=0,
+        user_id=user_id,
+        memories=[],
     )

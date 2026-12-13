@@ -156,3 +156,23 @@ class MessageOut(BaseModel):
 
 class ThreadDetail(ThreadOut):
     messages: list[MessageOut]
+
+
+# ------------------------------------------------------------ memory (Day 10)
+class MemoryOut(BaseModel):
+    """One finding kept in long-term memory: a source that an earlier report cited."""
+
+    id: int
+    url: str
+    title: str
+    snippet: str = Field(description="The first characters of the saved passages.")
+    question: str = Field(description="The research question that led to this finding.")
+    thread_id: str | None = Field(description="The thread where it was found (deleting that thread deletes it).")
+    created_at: datetime
+    score: float | None = Field(
+        default=None, description="Cosine similarity to the query (0-1). Only filled by /memories/search."
+    )
+
+
+class MemoriesCleared(BaseModel):
+    deleted: int

@@ -24,8 +24,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
-# Only needed with CHECKPOINT_BACKEND=postgres (Day 10 / deployment).
-postgres = ["langgraph-checkpoint-postgres", "psycopg[binary,pool]"]
+# Day 10: needed when DATABASE_URL is PostgreSQL (pgvector similarity search) and for
+# CHECKPOINT_BACKEND=postgres. The default SQLite setup works without it.
+postgres = ["langgraph-checkpoint-postgres", "psycopg[binary,pool]", "pgvector"]
 
 [tool.setuptools.packages.find]
 include = ["app*", "mcp_server*"]

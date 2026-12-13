@@ -1,5 +1,5 @@
 """Day 7 tests: the event generator (app/agent/streaming.py) and POST /chat/stream.
-(Day 9 adds tests for pausing and resuming in tests/test_approval.py.)
+(Day 9 adds tests for pausing and resuming in tests/test_approval.py, Day 10 for memory in tests/test_memory.py.)
 
 Everything runs on the fakes from conftest.py, so it is offline and fast.
 The default fake LLM is not a real chat model, so it emits no tokens; the token tests
@@ -44,8 +44,9 @@ def test_events_follow_the_graph_including_the_revise_loop():
     events = _run()
     assert events[0] == {"event": "start", "data": {"question": "What is X?"}}
     assert events[-1]["event"] == "report"
-    # The fake critic always asks for a rewrite, so writer and critic run twice.
-    order = ["planner", "searcher", "reader", "writer", "critic", "writer", "critic"]
+    # Day 10: the run starts with the memory lookup. The fake critic always asks for a rewrite,
+    # so writer and critic run twice.
+    order = ["recall", "planner", "searcher", "reader", "writer", "critic", "writer", "critic"]
     assert _steps(events) == [(kind, n) for n in order for kind in ("step_start", "step_done")]
 
 
@@ -60,9 +61,10 @@ def test_step_done_carries_a_small_summary():
     for e in _run():
         if e["event"] == "step_done":
             done.setdefault(e["data"]["node"], e["data"])
+    assert done["recall"]["recalled"] == 0  # no user, so nothing is recalled
     assert len(done["planner"]["sub_questions"]) == 3
     assert done["searcher"]["searches"] == 3 and done["searcher"]["failed_searches"] == 0
-    assert [s["id"] for s in done["reader"]["sources"]] == [1, 2, 3]
+    assert [s["id"] for s in done["reader"]["sources"]] == [1, 2, 3] and done["reader"]["recalled"] == 0
     assert set(done["reader"]["sources"][0]) == {"id", "title", "url"}  # passages are not leaked
     assert done["critic"]["needs_revision"] is True and done["critic"]["revision_count"] == 1
     assert all(d["seconds"] >= 0 for d in done.values())

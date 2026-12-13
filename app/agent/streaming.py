@@ -1,4 +1,4 @@
-"""Turns one LangGraph run into a stream of small, UI-friendly events (Day 7, extended on Day 9).
+"""Turns one LangGraph run into a stream of small, UI-friendly events (Day 7, extended on Days 9 and 10).
 
 `stream_research(graph, question)` and `stream_resume(graph, config, decision)` are plain
 generators of {"event": str, "data": dict}. They know nothing about HTTP: app/api/main.py
@@ -15,6 +15,10 @@ Events, in the order a client sees them:
     error              {detail}                the run failed; nothing else follows
 
 Every stream ends with exactly one of: report, approval_required or error.
+
+The first step of a new run is `recall` (Day 10): its step_done says how many earlier findings
+were recalled from long-term memory, and the reader's step_done says how many of the sources are
+such findings.
 
 The live tokens are a preview. The `report` event carries the finalized text (invalid
 citations removed, Sources list appended), so a client should replace the preview with it.
@@ -39,6 +43,7 @@ from .state import ResearchState, initial_state
 log = logging.getLogger(__name__)
 
 LABELS = {
+    "recall": "Recalling earlier findings",
     "planner": "Planning sub-questions",
     "searcher": "Searching the web",
     "reader": "Reading sources",
@@ -50,7 +55,7 @@ LABELS = {
 INTERRUPT_KEY = "__interrupt__"
 
 # The graph is a straight line until the critic (and then the approval) decide whether to loop back.
-_NEXT = {"planner": "searcher", "searcher": "reader", "reader": "writer", "writer": "critic"}
+_NEXT = {"recall": "planner", "planner": "searcher", "searcher": "reader", "reader": "writer", "writer": "critic"}
 
 
 def _next_node(node: str, state: ResearchState) -> str | None:
@@ -72,6 +77,8 @@ def _step_start(node: str, state: ResearchState) -> dict:
 
 def _summary(node: str, update: dict) -> dict:
     """A few facts about what the node produced (never the full text: the report event has that)."""
+    if node == "recall":
+        return {"recalled": len(update["memories"])}
     if node == "planner":
         return {"sub_questions": update["sub_questions"]}
     if node == "searcher":
@@ -82,7 +89,10 @@ def _summary(node: str, update: dict) -> dict:
             "hits": sum(len(e["results"]) for e in entries),
         }
     if node == "reader":
-        return {"sources": [{"id": s["id"], "title": s["title"], "url": s["url"]} for s in update["sources"]]}
+        return {
+            "sources": [{"id": s["id"], "title": s["title"], "url": s["url"]} for s in update["sources"]],
+            "recalled": sum(1 for s in update["sources"] if s.get("from_memory")),
+        }
     if node == "writer":
         return {"draft_chars": len(update["draft"])}
     if node == "critic":
@@ -164,13 +174,16 @@ def _stream(graph, graph_input, state: dict, config, node: str, question: str) -
     }
 
 
-def stream_research(graph, question: str, config=None, require_approval: bool = False) -> Iterator[dict]:
+def stream_research(
+    graph, question: str, config=None, require_approval: bool = False, user_id: int | None = None
+) -> Iterator[dict]:
     """Start a new run and yield events. Failures become a final `error` event instead of raising.
 
     `config` ({"configurable": {"thread_id": ...}}) is needed when the graph has a checkpointer.
+    `user_id` (Day 10) selects whose long-term memory the run may recall from; None recalls nothing.
     """
-    state = initial_state(question, require_approval)
-    yield from _stream(graph, dict(state), dict(state), config, "planner", question)
+    state = initial_state(question, require_approval, user_id)
+    yield from _stream(graph, dict(state), dict(state), config, "recall", question)
 
 
 def stream_resume(graph, config, decision: dict | None = None) -> Iterator[dict]:

@@ -5,8 +5,14 @@ Day 8: every test also gets its own empty in-memory database, so tests never tou
 research.db and never see each other's data.
 
 Day 9: every test also gets a fresh in-memory checkpointer (never checkpoints.db), and
-`BrokenGraph` replaces the hand-written "broken graph" fakes of the earlier tests."""
+`BrokenGraph` replaces the hand-written "broken graph" fakes of the earlier tests.
+
+Day 10: embeddings are faked too (a word-hashing "embedding": texts that share words get a
+high cosine similarity, so recall can be tested offline), and long-term memory is switched OFF
+by default, so the older tests keep seeing exactly the sources they expect. Tests of the
+memory itself use the `memory_on` fixture from tests/test_memory.py."""
 import hashlib
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +49,25 @@ class _FakeLLM:
         return SimpleNamespace(content="# Report\n\nX is a thing [1][2]. It works well [3, 99].")
 
 
+class _FakeEmbeddings:
+    """Bag-of-words vectors: every word adds 1 to one of 256 buckets. Two texts that share
+    words are similar (cosine > 0); texts with no word in common are (almost always) orthogonal."""
+
+    DIM = 256
+
+    def _vector(self, text: str) -> list[float]:
+        vector = [0.0] * self.DIM
+        for word in re.findall(r"[a-z0-9]+", text.lower()):
+            vector[int(hashlib.md5(word.encode()).hexdigest(), 16) % self.DIM] += 1.0
+        return vector
+
+    def embed_documents(self, texts):
+        return [self._vector(t) for t in texts]
+
+    def embed_query(self, text):
+        return self._vector(text)
+
+
 class BrokenGraph:
     """A fake compiled graph whose run raises `error`. It reports 'no unfinished run' to get_state()."""
 
@@ -75,6 +100,14 @@ def fake_external_services(monkeypatch):
     monkeypatch.setattr("app.agent.nodes.fetch_page", _fake_fetch)
     # Retry backoff must not make tests slow.
     monkeypatch.setattr("app.agent.retry.time.sleep", lambda seconds: None)
+
+
+@pytest.fixture(autouse=True)
+def fake_embeddings_and_no_memory(monkeypatch):
+    """Offline embeddings, and long-term memory off unless a test asks for it."""
+    fake = _FakeEmbeddings()
+    monkeypatch.setattr("app.memory.embeddings.get_embeddings", lambda: fake)
+    monkeypatch.setattr(settings, "memory_enabled", False)
 
 
 @pytest.fixture(autouse=True)

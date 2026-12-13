@@ -24,6 +24,12 @@ checkpoint `thread_id`. That makes runs resumable:
   * GET /threads/{id}/run tells which of the two (or neither) applies, and
     DELETE /threads/{id}/run throws an unfinished run away.
 A report is saved in the chat history only when the run completes, never as a draft.
+
+Day 10: long-term memory. Every run gets the caller's user id, so its `recall` step can pull
+in findings from the user's earlier threads. When a report is saved, the sources it cited are
+saved as memories too (`_remember`, right after `_save_answer`). So a draft that is still
+waiting for approval is never remembered. The /memories routes (app/api/memories.py) let a
+person list, search and delete what is remembered.
 """
 import json
 import logging
@@ -40,18 +46,21 @@ from app.agent.checkpoint import close_checkpointer, delete_checkpoints, get_che
 from app.agent.graph import build_graph
 from app.agent.state import initial_state
 from app.agent.streaming import stream_research, stream_resume
+from app.config import settings
 from app.db import crud
 from app.db.models import Thread, User
 from app.db.session import SessionLocal, get_db, init_db
+from app.memory import service as memory_service
 from app.tools.mcp_client import get_client
 
 from .deps import get_current_user, get_thread_or_404
+from .memories import router as memories_router
 from .schemas import ApprovalDecision, ChatRequest, ChatResponse, ErrorResponse, HealthResponse, RunStatus
 from .threads import router as threads_router
 
 log = logging.getLogger(__name__)
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 
 @lru_cache
@@ -62,7 +71,7 @@ def get_graph():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()  # create the tables on first start
+    init_db()  # create the tables on first start (and enable pgvector on PostgreSQL)
     yield
     # Shutdown: stop the MCP server subprocess and close the checkpoint database.
     get_client().close()
@@ -73,12 +82,14 @@ app = FastAPI(
     title="Research Assistant Agent",
     description=(
         "Ask a research question, get a cited Markdown report. Chats are saved in threads, "
-        "and runs can pause for human approval and resume after a restart."
+        "runs can pause for human approval and resume after a restart, and findings are "
+        "remembered across threads."
     ),
     version=VERSION,
     lifespan=lifespan,
 )
 app.include_router(threads_router)
+app.include_router(memories_router)
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -100,22 +111,40 @@ def _prepare_thread(db: Session, user: User, request: ChatRequest) -> Thread:
     return thread
 
 
+def _remember(thread_id: str, answer: dict) -> None:
+    """Keep the sources a finished report cited as long-term memories (best effort).
+
+    The passages are not in `answer` (the API never returns them), so they are read from the run's
+    final checkpoint. A failure here is logged and never touches the report the user already has.
+    """
+    if not settings.memory_enabled:
+        return
+    try:
+        sources = get_graph().get_state(_config(thread_id)).values.get("sources", [])
+        memory_service.remember_run(thread_id, answer["question"], answer["report"], sources)
+    except Exception:  # noqa: BLE001
+        log.exception("could not remember the findings of thread %s", thread_id)
+
+
 def _save_answer(thread_id: str, answer: dict) -> int | None:
     """Save a finished report. Returns the message id, or None if it could not be saved.
 
     Uses its own short session: the agent may have run for minutes, and for /chat/stream
     this runs inside the response generator, after the request-scoped session is gone.
     A failure here is logged but never throws away a report the user already waited for.
+    Once the report is saved, its findings are remembered (Day 10).
     """
     try:
         with SessionLocal() as session:
             thread = crud.get_thread_by_id(session, thread_id)
             if thread is None:  # the thread was deleted while the agent was running
                 return None
-            return crud.save_answer(session, thread, answer).id
+            message_id = crud.save_answer(session, thread, answer).id
     except Exception:  # noqa: BLE001
         log.exception("could not save the answer to thread %s", thread_id)
         return None
+    _remember(thread_id, answer)
+    return message_id
 
 
 # ------------------------------------------------------- runs (Day 9)
@@ -215,16 +244,17 @@ def chat(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ChatResponse:
-    """Run the full research loop (plan, search, read, write, critique) and return the report.
+    """Run the full research loop (recall, plan, search, read, write, critique) and return the report.
 
     The question and the report are saved in a thread: pass `thread_id` to continue one,
-    or leave it out to start a new thread (its id is in the response).
+    or leave it out to start a new thread (its id is in the response). Findings from your
+    earlier threads can be reused, and this report's sources are remembered for later.
 
     With `require_approval: true` the run pauses before the report is final: the response has
     status "awaiting_approval" and the draft; answer it with POST /threads/{thread_id}/resume.
     """
     thread_id = _prepare_thread(db, user, request).id  # 404/409 for a bad thread, before any agent work
-    return _execute(thread_id, initial_state(request.question, request.require_approval))
+    return _execute(thread_id, initial_state(request.question, request.require_approval, user.id))
 
 
 def _sse(event: dict) -> str:
@@ -283,9 +313,10 @@ def chat_stream(
     """
     graph = get_graph()
     thread_id = _prepare_thread(db, user, request).id
+    user_id = user.id
 
     def events():
-        for event in stream_research(graph, request.question, _config(thread_id), request.require_approval):
+        for event in stream_research(graph, request.question, _config(thread_id), request.require_approval, user_id):
             yield _sse(_decorate(event, thread_id))
 
     return _sse_response(events())

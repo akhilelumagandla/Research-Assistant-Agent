@@ -1,7 +1,8 @@
-"""Engine and sessions (Day 8).
+"""Engine and sessions (Day 8; PostgreSQL + pgvector setup on Day 10).
 
-DATABASE_URL decides the database: SQLite file by default, PostgreSQL later (Day 10 needs
-it for pgvector) without code changes, just a different URL and driver.
+DATABASE_URL decides the database: a SQLite file by default, PostgreSQL with the pgvector
+extension for real vector search (see docker-compose.yml and the README). Same code, just a
+different URL and driver.
 
 `SessionLocal` is a session factory. Endpoints get a request-scoped session through the
 `get_db` dependency (app/api/deps.py); the streaming endpoint opens its own short-lived
@@ -9,13 +10,13 @@ sessions, because its generator keeps running after the request handler has retu
 """
 from typing import Iterator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
 
-from .models import Base
+from .models import Base, Vector
 
 
 def make_engine(url: str, **kwargs) -> Engine:
@@ -43,7 +44,18 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
 def init_db() -> None:
-    """Create the tables if they do not exist yet (called once at API startup)."""
+    """Create the tables if they do not exist yet (called once at API startup).
+
+    On PostgreSQL the pgvector extension is enabled first (the `memories.embedding` column needs it).
+    """
+    if engine.dialect.name == "postgresql":
+        if Vector is None:
+            raise RuntimeError(
+                'DATABASE_URL points to PostgreSQL but the "pgvector" package is missing. '
+                'Install it with: pip install -e ".[postgres]"'
+            )
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(engine)
 
 

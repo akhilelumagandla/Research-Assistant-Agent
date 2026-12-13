@@ -5,6 +5,7 @@ Day 3: reader (page fetching + passage extraction) and writer (cited report) are
 Day 4: critic (LLM fact-checker) is real, and every LLM call retries transient errors.
 Day 5: search and page reading go through our own MCP server (see app/tools/mcp_tools.py),
        which also adds PDF and arXiv reading.
+Day 10: recall (long-term memory) runs first; the reader adds the recalled findings to the sources.
 """
 import logging
 import re
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.llm import get_llm
+from app.memory.service import recall_for_question
 from app.tools.fetch import FetchError
 from app.tools.mcp_tools import fetch_page, search_web  # served by mcp_server/server.py
 from app.tools.search import SearchError
@@ -25,6 +27,18 @@ from .retry import invoke_with_retry
 from .state import ResearchState
 
 log = logging.getLogger(__name__)
+
+
+# ----------------------------------------------------------------- recall
+def recall(state: ResearchState) -> dict:
+    """Look up findings from the user's earlier runs that are relevant to this question.
+
+    Never fails the run: without a user, with memory switched off or on any error it recalls nothing.
+    """
+    user_id = state.get("user_id")
+    if user_id is None:
+        return {"memories": []}
+    return {"memories": recall_for_question(user_id, state["question"])}
 
 
 # ---------------------------------------------------------------- planner
@@ -124,7 +138,11 @@ def _read_one(cand: dict) -> list[str]:
 
 
 def reader(state: ResearchState) -> dict:
-    """Fetch the pages behind the search hits and keep the passages the writer may cite."""
+    """Fetch the pages behind the search hits and keep the passages the writer may cite.
+
+    Day 10: findings recalled from memory are appended after the fresh sources (a fresh page
+    wins when both have the same URL). They get the next citation numbers and `from_memory: True`.
+    """
     cands = _candidates(state["search_results"])[: settings.max_sources]
     with ThreadPoolExecutor(max_workers=settings.fetch_workers) as pool:
         all_passages = list(pool.map(_read_one, cands))
@@ -141,6 +159,22 @@ def reader(state: ResearchState) -> dict:
                 "passages": passages,
             }
         )
+
+    seen = {s["url"] for s in sources}
+    for memory in state.get("memories", []):
+        if memory["url"] in seen or not memory["passages"]:
+            continue
+        seen.add(memory["url"])
+        sources.append(
+            {
+                "id": len(sources) + 1,
+                "url": memory["url"],
+                "title": memory["title"] or memory["url"],
+                "passages": memory["passages"],
+                "from_memory": True,
+            }
+        )
+
     if not sources:
         raise RuntimeError("Reader found no readable sources")
     return {"sources": sources}

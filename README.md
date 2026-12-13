@@ -3,10 +3,10 @@
 A multi-step AI research agent built with **LangGraph**, **MCP** and **FastAPI**.
 Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
-Conversations and results are persisted so any chat can be resumed, and a run can
-pause for a human to approve the report before it is final.
+Conversations and results are persisted so any chat can be resumed, a run can
+pause for a human to approve the report, and findings are **remembered across chats**.
 
-> Status: Day 9 of 14. The research loop (planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), saves every question and report in a database grouped into threads (`/threads` endpoints), and now saves its own progress with a LangGraph checkpointer: a run can **pause for human approval** and **resume after a failure or a server restart**.
+> Status: Day 10 of 14. The research loop (recall, planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), saves every question and report in a database grouped into threads (`/threads` endpoints), saves its own progress with a LangGraph checkpointer (**pause for human approval**, **resume after a failure or restart**), and now has **long-term memory**: the sources a finished report cited are stored as vectors (pgvector) and recalled in later chats.
 
 ## Problem
 
@@ -26,17 +26,18 @@ Students and developers who want a cited, trustworthy summary of a topic fast.
 ## Architecture
 
 ```
-START → planner → searcher → reader → writer → critic ──(needs revision and rounds < 2)──→ writer
-                                         ▲           ├──(good enough, no approval)──→ END
-                                         │           └──(good enough, require_approval)──→ approval ──(approved)──→ END
-                                         └────────────────────(rejected by a person, with feedback)──────────┘
+START → recall → planner → searcher → reader → writer → critic ──(needs revision and rounds < 2)──→ writer
+                                                  ▲           ├──(good enough, no approval)──→ END
+                                                  │           └──(good enough, require_approval)──→ approval ──(approved)──→ END
+                                                  └────────────────────(rejected by a person, with feedback)──────────┘
 ```
 
 | Node | Responsibility | Writes to state |
 |---|---|---|
+| recall | Find findings from the user's earlier chats that match the question (long-term memory) | `memories` |
 | planner | Break the question into 3-5 sub-questions | `sub_questions` |
 | searcher | Run a web search per sub-question (MCP tool `web_search`) | `search_results` |
-| reader | Fetch top pages, PDFs and arXiv papers (MCP tools), extract relevant passages | `sources` |
+| reader | Fetch top pages, PDFs and arXiv papers (MCP tools), extract relevant passages, add the recalled findings | `sources` |
 | writer | Draft a report citing only `sources` (rewrites using the critic's or the person's feedback) | `draft` |
 | critic | Fact-check claims against sources, give verdict + feedback | `critique`, `needs_revision`, `revision_count` |
 | approval | Pause the run and wait for a person (only when `require_approval` is set) | `approval`, `human_feedback`, `human_rounds` |
@@ -46,6 +47,7 @@ Reliability notes:
 - LLM calls go through `invoke_with_retry`, which retries transient errors (503 high demand, 429 rate limits) with backoff.
 - The critic only requests a revision when it names at least one concrete problem. If the critic itself fails, the draft is accepted rather than lost.
 - Citations pointing to non-existent sources are stripped, and the Sources list is built from state, never by the LLM.
+- Memory is best effort: if the embedding API or the database fails, the run goes on without it.
 
 Tools over MCP (Day 5):
 
@@ -78,11 +80,15 @@ Client → FastAPI (app/api/main.py) → compiled LangGraph (built once) ⇄ MCP
 | `POST /threads` | Create an empty thread (optional body `{"title": "..."}`). Not required: `/chat` creates one when no `thread_id` is sent |
 | `GET /threads/{id}` | One thread with all its messages, oldest first (questions and reports, with sources and sub-questions) |
 | `PATCH /threads/{id}` | Rename: body `{"title": "..."}` |
-| `DELETE /threads/{id}` | Delete a thread, its messages and its saved agent state (204) |
+| `DELETE /threads/{id}` | Delete a thread, its messages, its saved agent state and the findings remembered from it (204) |
 | `GET /threads/{id}/run` | Is the thread's last run `idle`, `awaiting_approval` or `interrupted`? Includes the current draft |
 | `POST /threads/{id}/resume` | Continue an unfinished run. Paused: body `{"approved": true}` or `{"approved": false, "feedback": "..."}`. Interrupted: no body |
 | `POST /threads/{id}/resume/stream` | Same as `/resume`, streamed as Server-Sent Events |
 | `DELETE /threads/{id}/run` | Discard an unfinished run (204) |
+| `GET /memories` | What the agent remembers for you, newest first (`?limit=50&offset=0`) |
+| `GET /memories/search?q=...` | Search your memory by meaning (`&limit=5`); each hit has a similarity `score` |
+| `DELETE /memories/{id}` | Forget one finding (204) |
+| `DELETE /memories` | Forget everything stored for you: `{"deleted": n}` |
 | `GET /docs` | Interactive Swagger UI (try `/chat` from the browser; it cannot show a live stream) |
 
 Status codes for `/chat`: `200` success (or paused for approval), `404` unknown `thread_id`, `409` the thread still has an unfinished run, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
@@ -102,7 +108,7 @@ stream_research() / stream_resume() yield {"event", "data"} dicts  →  _sse() f
 | `start` | `{question, thread_id}` | the run begins (or continues) |
 | `step_start` | `{node, label, round?}` | a node begins (`round` for writer and critic) |
 | `token` | `{text}` | a piece of the writer's draft, live |
-| `step_done` | `{node, label, seconds, ...}` | a node finished, plus a small summary (sub-questions, source list, critic verdict, approval...) |
+| `step_done` | `{node, label, seconds, ...}` | a node finished, plus a small summary (recalled findings, sub-questions, source list, critic verdict, approval...) |
 | `approval_required` | `{question, draft, sources, revision_count, human_rounds, thread_id}` | the run paused and waits for a person: always the last event of that stream |
 | `report` | same fields as the `/chat` response (incl. `thread_id`, `message_id`) | success: always the last event |
 | `error` | `{detail}` | failure: always the last event (the HTTP status is already 200 by then) |
@@ -112,6 +118,7 @@ Notes for client authors:
 - The `token` text is a live **preview**. The `report` event holds the final text (invalid citations removed, Sources list appended): replace the preview with it.
 - When the draft is sent back (by the critic or by a person), a new `step_start` for `writer` arrives: clear the preview and start again.
 - Only the writer's tokens are streamed. The planner and critic return structured output, which is not meant to be read token by token.
+- A new run starts with the `recall` step. Its `step_done` has `recalled` (how many earlier findings matched); the `reader`'s `step_done` has `recalled` too (how many of the sources came from memory).
 - Browsers' `EventSource` only supports GET, so a web client uses `fetch()` with a streamed response body (the Streamlit client on Day 11 will use `httpx`).
 
 Chat history (Day 8):
@@ -124,8 +131,8 @@ users        threads      messages
 - `POST /chat` and `POST /chat/stream` save the **question** before the agent runs and the **report** when it finishes. A failed run keeps its question (so the history shows what was asked); a report that cannot be saved is logged but still returned. A *draft* waiting for approval is not chat history: the report is saved when it is approved.
 - An assistant message stores the report text in `content` and the extras (sources, sub-questions, critic rounds, timing) in a JSON `meta` column, so reopening a chat shows everything again.
 - Thread ids are random UUIDs. A thread is always looked up through its owner: another user's thread answers `404`, exactly like a missing one.
-- **Who is the user?** There is no login (non-goal). Send an `X-User: <name>` header to keep separate histories; without it everything belongs to the `default` user. This separates histories, it is not security.
-- The database is `DATABASE_URL` (SQLite file `research.db` by default). Tables are created at API startup (`init_db()`); migrations with Alembic are not set up. After changing a model, delete `research.db` in development.
+- **Who is the user?** There is no login (non-goal). Send an `X-User: <name>` header to keep separate histories (and separate memories); without it everything belongs to the `default` user. This separates data, it is not security.
+- The database is `DATABASE_URL` (SQLite file `research.db` by default). Tables are created at API startup (`init_db()`); migrations with Alembic are not set up. After changing a model, delete `research.db` in development. (The new `memories` table of Day 10 is simply added to an existing database.)
 
 Checkpointer, human approval and resuming (Day 9):
 
@@ -141,7 +148,27 @@ every finished step ──save──▶ checkpoint (SQLite file checkpoints.db),
 - **Resuming after a failure or restart**: if a run dies halfway (a failed search, a restart, Ctrl+C), the saved state is kept. `GET /threads/{id}/run` says `interrupted` and the next step; `POST /threads/{id}/resume` with no body continues from the last finished step without repeating the earlier work (and its LLM and search costs).
 - A thread with an unfinished run refuses new questions (`409`) until the run is resumed or discarded (`DELETE /threads/{id}/run`). The question of a discarded run stays in the history; no report is saved for it.
 - `elapsed_seconds` of a resumed run only counts the resumed part.
-- A thread does not yet change the agent's behaviour: each question is researched on its own, and old checkpoints of finished runs are kept (they are removed with the thread). Using earlier messages and findings comes with long-term memory (Day 10).
+- A thread's earlier messages are not fed to the agent: each question is researched on its own. What carries over between questions (in the same thread or a different one) is the long-term memory below.
+
+Long-term memory (Day 10):
+
+```
+ finished report ──▶ _remember() ──▶ embed the cited sources ──▶ table `memories` (vector column)
+                                                                        │
+ new question ──▶ recall node ──▶ embed the question ──▶ cosine search ─┘ (this user only, recent, similar enough)
+                       │
+                       └─▶ memories in the state ──▶ reader adds them as extra numbered sources ──▶ writer / critic as usual
+```
+
+- **What is remembered:** the sources a finished report actually *cited*: URL, title and the passages the reader extracted, plus the question that led to them. Not the whole report, and never a draft that is still waiting for approval (memories are saved at the same moment as the report, in `app/api/main.py`).
+- **How it is found again:** the `recall` node embeds the new question (Gemini `gemini-embedding-001`, 768 dimensions) and takes the `MEMORY_TOP_K` (3) most similar findings with cosine similarity of at least `MEMORY_MIN_SCORE` (0.6) that are younger than `MEMORY_MAX_AGE_DAYS` (90). Only the caller's own memories are searched.
+- **How it is used:** the reader appends recalled findings after the fresh sources (a fresh page wins when the URL is the same). They are ordinary numbered sources, so the writer cites them, the critic checks them against their stored passages, and they appear in the Sources list with their original URL. Every claim still traces back to a URL. Recalled findings are not saved again, so they never look newer than they are.
+- **One row per (user, URL):** finding the same page again refreshes its row instead of adding a duplicate.
+- **Where it lives:** `app/memory/` (`embeddings.py`, `store.py`, `service.py`) and the `memories` table (`app/db/models.py`). With **PostgreSQL** the `embedding` column is a pgvector `vector(768)` and the database ranks rows with the `<=>` cosine-distance operator; with the default **SQLite** the vector is stored as JSON and the same cosine similarity is computed in Python (fine for the few hundred rows one person collects, and it needs no extra server). There is no vector index yet: an exact scan over one user's rows is fast and always correct. Add an HNSW index when a table reaches tens of thousands of rows.
+- **Forgetting:** deleting a thread deletes the findings last made in it. `GET /memories`, `GET /memories/search`, `DELETE /memories/{id}` and `DELETE /memories` let a person inspect and clear their memory.
+- **Switch it off:** `MEMORY_ENABLED=false`. Runs without a user (the plain `python -m app.agent.graph` CLI) never use memory.
+- **Tuning:** `MEMORY_MIN_SCORE` is a first guess. The Day 12 evals are the place to measure whether recalled sources help or hurt citation accuracy. Changing `EMBEDDING_DIM` later needs a new `memories` table and re-embedding.
+- **Known limits:** the question is embedded on its own, so a short follow-up like "and what about stacking?" matches poorly (rewriting follow-ups with the thread history is a possible later step), and memory holds findings only, not user preferences.
 
 Planned system (built over later days):
 
@@ -156,7 +183,7 @@ Client → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server
 
 - **Chat history:** every question and report is saved in the database (done, Day 8).
 - **Short-term memory / resumable runs:** LangGraph checkpointer stores per-thread state, so paused or interrupted runs continue where they stopped (done, Day 9).
-- **Long-term memory (planned):** vector store of past findings and preferences, retrievable across threads.
+- **Long-term memory:** cited findings stored as vectors and recalled across threads (done, Day 10).
 
 ## Definition of "working"
 
@@ -175,14 +202,16 @@ research-agent/
 ├── app/
 │   ├── agent/        # state, nodes, approval, graph, prompts, retry, streaming, checkpoint
 │   ├── tools/        # search, fetch, pdf, arxiv, MCP client and gateway
-│   ├── api/          # FastAPI app (main.py), /threads routes, dependencies, Pydantic schemas
+│   ├── memory/       # long-term memory: embeddings, vector store, recall/remember service
+│   ├── api/          # FastAPI app (main.py), /threads and /memories routes, dependencies, Pydantic schemas
 │   ├── db/           # SQLAlchemy models, engine/sessions, crud helpers
 │   └── config.py     # settings from environment variables
 ├── mcp_server/       # custom MCP server (web_search, fetch_webpage, read_pdf, fetch_arxiv)
-├── scripts/          # stream_cli.py: terminal client with live progress, approval and resume
+├── scripts/          # stream_cli.py: terminal client with live progress, approval, resume and memory commands
 ├── evals/            # test questions and scoring
 ├── tests/
 ├── .env.example
+├── docker-compose.yml  # PostgreSQL + pgvector for long-term memory (Day 13 adds the API)
 ├── pyproject.toml
 ├── Dockerfile
 └── README.md
@@ -203,17 +232,30 @@ pip install -e ".[dev]"
 cp .env.example .env        # Windows: copy .env.example .env  (then add your keys)
 ```
 
+Optional, for real pgvector search (Day 10): run PostgreSQL with the extension and point `DATABASE_URL` at it.
+
+```bash
+docker compose up -d db                 # PostgreSQL 16 + pgvector on localhost:5432
+pip install -e ".[postgres]"
+# in .env:
+# DATABASE_URL=postgresql+psycopg://research:research@localhost:5432/research
+```
+
+The API enables the extension itself at startup (`CREATE EXTENSION IF NOT EXISTS vector`). Chat history lives in the database, so switching `DATABASE_URL` starts with an empty history (there is no migration from the SQLite file). Without this step everything still works on SQLite.
+
 ## Run
 
 ```bash
 pytest                                      # offline, uses fakes
-python -m app.agent.graph "your question"   # live CLI run: needs API keys in .env
+python -m app.agent.graph "your question"   # live CLI run: needs API keys in .env (no user, so no memory)
 python -m app.tools.mcp_client              # start the MCP server and list its tools
 uvicorn app.api.main:app --reload           # start the API on http://127.0.0.1:8000
 python scripts/stream_cli.py "your question"  # watch the agent work live (API must be running)
 python scripts/stream_cli.py --approve "your question"   # ... and approve or reject the draft in the terminal
 python scripts/stream_cli.py --resume <thread_id>        # continue a paused or interrupted run
 python scripts/stream_cli.py --thread <id> "a follow-up question"   # continue a saved thread
+python scripts/stream_cli.py --memories                  # list what the agent remembers
+python scripts/stream_cli.py --search-memory "boosting"  # search your memory by meaning
 ```
 
 Call the API (Windows PowerShell):
@@ -266,6 +308,23 @@ curl -X POST http://127.0.0.1:8000/threads/<thread_id>/resume
 curl -X DELETE http://127.0.0.1:8000/threads/<thread_id>/run
 ```
 
+Use and inspect the memory (Day 10):
+
+```bash
+# 1. ask something, then ask a related question in a NEW chat (no thread_id):
+#    the second run's "Recalling earlier findings" step finds sources from the first one
+curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
+  -d '{"question": "What is the difference between bagging and boosting?"}'
+curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
+  -d '{"question": "How does gradient boosting reduce bias?"}'
+
+# 2. see what is remembered, search it, forget it
+curl http://127.0.0.1:8000/memories
+curl "http://127.0.0.1:8000/memories/search?q=boosting&limit=3"
+curl -X DELETE http://127.0.0.1:8000/memories/<id>
+curl -X DELETE http://127.0.0.1:8000/memories
+```
+
 A failed `/chat` returns an error without a thread id: find the thread with `GET /threads` (most recent first).
 
 ## Roadmap
@@ -279,6 +338,6 @@ A failed `/chat` returns an error without a thread id: find the thread with `GET
 - [x] Day 7: streaming (SSE) of agent steps and tokens
 - [x] Day 8: database (users, threads, messages) and `/threads` endpoints
 - [x] Day 9: LangGraph checkpointer, human approval before the final report, resumable runs
-- [ ] Day 10: long-term memory (pgvector)
+- [x] Day 10: long-term memory (pgvector): cited findings stored as vectors and recalled across threads
 - [ ] Day 11-12: frontend and evaluation
 - [ ] Day 13-14: Docker, deploy, demo

@@ -8,7 +8,13 @@ Day 9: build_graph() takes an optional checkpointer, and there is a new `approva
        └────(good enough, require_approval)──→ approval ──(rejected)──→ writer
        └────(good enough, no approval)──────→ END   approval ──(approved)──→ END
 
-Runs started without `require_approval` never touch the approval node.
+Day 10: a `recall` node runs first. It looks up findings from the user's earlier runs (long-term
+memory) and the reader adds them to the sources. Saving a finished report's findings is NOT a
+node: it happens where the report is saved (app/api/main.py), so a draft nobody approved never
+becomes a memory.
+
+Runs started without `require_approval` never touch the approval node, and runs without a
+`user_id` (like the CLI below) recall nothing.
 """
 import sys
 
@@ -20,7 +26,7 @@ from . import nodes
 from .approval import approval
 from .state import ResearchState, initial_state
 
-NODE_NAMES = ["planner", "searcher", "reader", "writer", "critic"]
+NODE_NAMES = ["recall", "planner", "searcher", "reader", "writer", "critic"]
 
 
 def route_after_critic(state: ResearchState) -> str:
@@ -45,7 +51,8 @@ def build_graph(checkpointer=None):
     for name in NODE_NAMES:
         g.add_node(name, getattr(nodes, name))
     g.add_node("approval", approval)
-    g.add_edge(START, "planner")
+    g.add_edge(START, "recall")
+    g.add_edge("recall", "planner")
     g.add_edge("planner", "searcher")
     g.add_edge("searcher", "reader")
     g.add_edge("reader", "writer")
@@ -58,7 +65,7 @@ def build_graph(checkpointer=None):
 if __name__ == "__main__":
     from app.tools.mcp_client import call_summary, get_client
 
-    graph = build_graph()  # no checkpointer: a quick one-shot run without approval
+    graph = build_graph()  # no checkpointer: a quick one-shot run without approval or memory
     question = " ".join(sys.argv[1:]) or "How do transformers handle long context?"
     state = initial_state(question)
     try:

@@ -1,6 +1,8 @@
-"""Database tables (Day 8): users, threads and messages.
+"""Database tables: users, threads and messages (Day 8), memories (Day 10).
 
     User 1 ──< Thread 1 ──< Message
+      │           │
+      └────< Memory (a finding kept for the long term; thread = where it was found)
 
 A *thread* is one conversation. Each research question the user asks becomes a "user"
 message, and the finished report becomes an "assistant" message. The assistant message
@@ -9,12 +11,24 @@ so the UI can show them again when an old chat is reopened.
 
 Thread ids are random UUID strings: they are safe to expose in URLs, and Day 9 reuses
 them as the LangGraph checkpointer's `thread_id`.
+
+A *memory* (Day 10) belongs to a user and outlives any single thread: it is how a new chat
+can build on what earlier chats found. Its `embedding` column is a pgvector `vector` on
+PostgreSQL and a plain JSON list on SQLite. Memories are removed with their user or thread
+by the database itself (ON DELETE CASCADE).
 """
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from app.config import settings
+
+try:  # only needed (and only installed) for PostgreSQL: pip install -e ".[postgres]"
+    from pgvector.sqlalchemy import Vector
+except ImportError:  # pragma: no cover - depends on the environment
+    Vector = None
 
 
 def _utcnow() -> datetime:
@@ -23,6 +37,13 @@ def _utcnow() -> datetime:
 
 def _new_id() -> str:
     return str(uuid.uuid4())
+
+
+def _embedding_type():
+    """vector(N) on PostgreSQL, JSON everywhere else (SQLite)."""
+    if Vector is None:
+        return JSON()
+    return JSON().with_variant(Vector(settings.embedding_dim), "postgresql")
 
 
 class Base(DeclarativeBase):
@@ -66,3 +87,26 @@ class Message(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     thread: Mapped[Thread] = relationship(back_populates="messages")
+
+
+class Memory(Base):
+    """One finding kept for the long term: a source that a finished report cited.
+
+    `content` holds the passages the reader extracted from the page (joined by blank lines),
+    `question` the research question that led to it, and `embedding` the vector used to find it
+    again. One row per (user, url): finding the same page again refreshes the row.
+    """
+
+    __tablename__ = "memories"
+    __table_args__ = (UniqueConstraint("user_id", "url", name="uq_memories_user_url"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    # The thread where the finding was (last) made. Deleting that thread deletes the memory too.
+    thread_id: Mapped[str | None] = mapped_column(ForeignKey("threads.id", ondelete="CASCADE"), index=True, nullable=True)
+    url: Mapped[str] = mapped_column(String(1000))
+    title: Mapped[str] = mapped_column(String(300))
+    content: Mapped[str] = mapped_column(Text)
+    question: Mapped[str] = mapped_column(String(500))
+    embedding = mapped_column(_embedding_type(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
