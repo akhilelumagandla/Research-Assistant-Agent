@@ -1,12 +1,12 @@
 # Research Assistant Agent
 
-A multi-step AI research agent built with **LangGraph**, **MCP** and **FastAPI**.
+A multi-step AI research agent built with **LangGraph**, **MCP**, **FastAPI** and **Streamlit**.
 Give it a question; it plans sub-questions, searches the web, reads sources,
 writes a cited report, and critiques its own draft before returning it.
 Conversations and results are persisted so any chat can be resumed, a run can
 pause for a human to approve the report, and findings are **remembered across chats**.
 
-> Status: Day 10 of 14. The research loop (recall, planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), saves every question and report in a database grouped into threads (`/threads` endpoints), saves its own progress with a LangGraph checkpointer (**pause for human approval**, **resume after a failure or restart**), and now has **long-term memory**: the sources a finished report cited are stored as vectors (pgvector) and recalled in later chats.
+> Status: Day 11 of 14. The research loop (recall, planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), saves every question and report in a database grouped into threads (`/threads` endpoints), saves its own progress with a LangGraph checkpointer (**pause for human approval**, **resume after a failure or restart**), has **long-term memory** (the sources a finished report cited are stored as vectors and recalled in later chats), and now has a **Streamlit frontend**: thread list, chat history, live streaming, approval buttons and a memory panel.
 
 ## Problem
 
@@ -119,7 +119,7 @@ Notes for client authors:
 - When the draft is sent back (by the critic or by a person), a new `step_start` for `writer` arrives: clear the preview and start again.
 - Only the writer's tokens are streamed. The planner and critic return structured output, which is not meant to be read token by token.
 - A new run starts with the `recall` step. Its `step_done` has `recalled` (how many earlier findings matched); the `reader`'s `step_done` has `recalled` too (how many of the sources came from memory).
-- Browsers' `EventSource` only supports GET, so a web client uses `fetch()` with a streamed response body (the Streamlit client on Day 11 will use `httpx`).
+- Browsers' `EventSource` only supports GET, so a web client uses `fetch()` with a streamed response body. The Streamlit frontend (Day 11) uses `httpx`, see `frontend/api_client.py`.
 
 Chat history (Day 8):
 
@@ -170,10 +170,25 @@ Long-term memory (Day 10):
 - **Tuning:** `MEMORY_MIN_SCORE` is a first guess. The Day 12 evals are the place to measure whether recalled sources help or hurt citation accuracy. Changing `EMBEDDING_DIM` later needs a new `memories` table and re-embedding.
 - **Known limits:** the question is embedded on its own, so a short follow-up like "and what about stacking?" matches poorly (rewriting follow-ups with the thread history is a possible later step), and memory holds findings only, not user preferences.
 
+Frontend (Day 11):
+
+```
+Browser ⇄ Streamlit (frontend/app.py) ──▶ ApiClient (frontend/api_client.py, httpx) ──HTTP / SSE──▶ FastAPI
+```
+
+- **Run it:** start the API (`uvicorn app.api.main:app --reload`), then in a second terminal `streamlit run frontend/app.py`, and open http://localhost:8501. `API_URL` (environment variable, default `http://127.0.0.1:8000`) points it at another API.
+- **Sidebar:** a *User* box (sent as `X-User`, so each name has its own chats and memory; changing it starts a new chat), the *Ask me to approve reports* switch, *New chat*, the **thread list** (most recent first; click to open), rename / delete for the open chat, and *What I remember* (list, search by meaning, forget one finding or everything).
+- **Main area:** the open thread's **history** (every question and report, with critic rounds, timing, the research plan and a Markdown download), and the chat box. A new chat is created by the first question.
+- **Streaming:** a question runs through `POST /chat/stream`. A status box lists each step as it finishes (including how many earlier findings were recalled), and the writer's draft appears token by token as a preview. When the run ends, the page reloads the saved history, which shows the final report (invalid citations removed, Sources list added).
+- **Approval:** with the switch on, the run ends with a *draft* panel: **Approve** saves it, **Send back** (with optional feedback) streams the rewrite and asks again.
+- **Unfinished runs:** a run that stopped half-way (failure, restart, or you reloaded the page while it streamed) shows a **Continue** / **Discard** panel; the chat box is disabled until you pick one (the API answers `409` otherwise).
+- **Design:** the frontend never imports the agent. It only speaks the HTTP API, so it could run on another machine. `api_client.py` has no Streamlit code and is tested with a mock transport (`tests/test_frontend_client.py`); the page itself is tested headless with Streamlit's `AppTest` against a fake client (`tests/test_frontend_app.py`, skipped when Streamlit is not installed).
+- **Known limits:** Streamlit re-runs the script on every click, so clicking another thread *while* a run streams stops the live view (the run is saved: continue it from its thread). The stream is also not saved if the browser tab closes before the report arrives, for the same reason as in the API (see `/chat/stream`). There is no login: the user name is a label, not security.
+
 Planned system (built over later days):
 
 ```
-Client → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server
+Streamlit → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server
                   │                     │
                   │                     └→ checkpointer (checkpoints.db)
                   └→ SQL database (users, threads, messages) + pgvector (long-term memory)
@@ -206,6 +221,8 @@ research-agent/
 │   ├── api/          # FastAPI app (main.py), /threads and /memories routes, dependencies, Pydantic schemas
 │   ├── db/           # SQLAlchemy models, engine/sessions, crud helpers
 │   └── config.py     # settings from environment variables
+├── frontend/         # Streamlit app (app.py) and its HTTP/SSE client (api_client.py)
+├── .streamlit/       # Streamlit settings (config.toml)
 ├── mcp_server/       # custom MCP server (web_search, fetch_webpage, read_pdf, fetch_arxiv)
 ├── scripts/          # stream_cli.py: terminal client with live progress, approval, resume and memory commands
 ├── evals/            # test questions and scoring
@@ -228,7 +245,7 @@ python -m venv .venv
 # macOS / Linux
 source .venv/bin/activate
 
-pip install -e ".[dev]"
+pip install -e ".[dev,frontend]"
 cp .env.example .env        # Windows: copy .env.example .env  (then add your keys)
 ```
 
@@ -250,7 +267,8 @@ pytest                                      # offline, uses fakes
 python -m app.agent.graph "your question"   # live CLI run: needs API keys in .env (no user, so no memory)
 python -m app.tools.mcp_client              # start the MCP server and list its tools
 uvicorn app.api.main:app --reload           # start the API on http://127.0.0.1:8000
-python scripts/stream_cli.py "your question"  # watch the agent work live (API must be running)
+streamlit run frontend/app.py               # the web UI on http://localhost:8501 (API must be running)
+python scripts/stream_cli.py "your question"  # watch the agent work live in the terminal (API must be running)
 python scripts/stream_cli.py --approve "your question"   # ... and approve or reject the draft in the terminal
 python scripts/stream_cli.py --resume <thread_id>        # continue a paused or interrupted run
 python scripts/stream_cli.py --thread <id> "a follow-up question"   # continue a saved thread
@@ -276,7 +294,7 @@ curl -N -X POST http://127.0.0.1:8000/chat/stream -H "Content-Type: application/
 ```
 
 Easiest for `/chat`: open http://127.0.0.1:8000/docs, expand `POST /chat`, click "Try it out".
-For `/chat/stream`, use `scripts/stream_cli.py` or curl.
+For `/chat/stream`, use the Streamlit app, `scripts/stream_cli.py` or curl.
 
 Read the saved history (the `thread_id` comes from any `/chat` response):
 
@@ -339,5 +357,6 @@ A failed `/chat` returns an error without a thread id: find the thread with `GET
 - [x] Day 8: database (users, threads, messages) and `/threads` endpoints
 - [x] Day 9: LangGraph checkpointer, human approval before the final report, resumable runs
 - [x] Day 10: long-term memory (pgvector): cited findings stored as vectors and recalled across threads
-- [ ] Day 11-12: frontend and evaluation
+- [x] Day 11: Streamlit frontend: thread list, history, live streaming, approval and memory panel
+- [ ] Day 12: evaluation (20-30 questions, citation accuracy, cost and latency, LangSmith)
 - [ ] Day 13-14: Docker, deploy, demo

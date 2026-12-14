@@ -24,6 +24,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+# Day 11: the Streamlit frontend (frontend/app.py). The API itself does not need it.
+frontend = ["streamlit>=1.50"]
 # Day 10: needed when DATABASE_URL is PostgreSQL (pgvector similarity search) and for
 # CHECKPOINT_BACKEND=postgres. The default SQLite setup works without it.
 postgres = ["langgraph-checkpoint-postgres", "psycopg[binary,pool]", "pgvector"]
