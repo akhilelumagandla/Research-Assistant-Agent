@@ -3,6 +3,8 @@
 Every other module imports `settings` from here instead of reading
 os.environ directly, so configuration lives in one place.
 """
+import os
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +15,7 @@ class Settings(BaseSettings):
     tavily_api_key: str = ""
     langsmith_api_key: str = ""
     langsmith_tracing: bool = False
+    langsmith_project: str = "research-assistant-agent"  # Day 12: where the traces appear in LangSmith
     database_url: str = "sqlite:///./research.db"
     max_revisions: int = 2
 
@@ -52,7 +55,31 @@ class Settings(BaseSettings):
     memory_max_age_days: int = 90  # ignore findings older than this (0 = no limit)
     memory_max_chars: int = 4000  # text kept per finding
 
+    # Day 12: evaluation (see evals/run_eval.py)
+    judge_model: str = ""  # model that grades the reports; empty = same as llm_model. A different one is fairer
+    # Prices in USD per 1 million tokens, copied from your provider's pricing page. 0 = unknown (cost shows n/a).
+    eval_price_input_per_m: float = 0.0
+    eval_price_output_per_m: float = 0.0
+    eval_tavily_cost_per_search: float = 0.008  # USD per basic search (1 credit); check your Tavily plan
+
     llm_model: str = "gemini-3.8-flash"
     fetch_user_agent: str = "ResearchAssistantBot/0.1 (+https://github.com/akhilelumagandla/Research-Assistant-Agent) httpx"
 
 settings = Settings()
+
+
+def _enable_langsmith(cfg: Settings) -> None:
+    """Export the LangSmith settings to the process environment (Day 12).
+
+    pydantic-settings reads .env but does not copy it into os.environ, and LangChain / LangGraph
+    look for LANGSMITH_* there. Runs once at import, before any traced call, because LangSmith
+    caches what it reads. Without a key or with tracing off, nothing is exported (no traces sent).
+    """
+    if not (cfg.langsmith_tracing and cfg.langsmith_api_key):
+        return
+    os.environ.setdefault("LANGSMITH_TRACING", "true")
+    os.environ.setdefault("LANGSMITH_API_KEY", cfg.langsmith_api_key)
+    os.environ.setdefault("LANGSMITH_PROJECT", cfg.langsmith_project)
+
+
+_enable_langsmith(settings)

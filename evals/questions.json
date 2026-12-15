@@ -8,5 +8,20 @@
   {"id": 7, "type": "recent", "question": "What are the latest developments in the Model Context Protocol?"},
   {"id": 8, "type": "recent", "question": "What are recent advances in long-context language models?"},
   {"id": 9, "type": "factual", "question": "How do vector databases perform similarity search?"},
-  {"id": 10, "type": "recent", "question": "What are current best practices for evaluating LLM agents?"}
+  {"id": 10, "type": "recent", "question": "What are current best practices for evaluating LLM agents?"},
+  {"id": 11, "type": "factual", "question": "What is the difference between precision and recall, and when does each matter?"},
+  {"id": 12, "type": "factual", "question": "How does the Raft consensus algorithm elect a leader?"},
+  {"id": 13, "type": "factual", "question": "What is the vanishing gradient problem and how is it mitigated?"},
+  {"id": 14, "type": "factual", "question": "How does HNSW indexing speed up approximate nearest neighbor search?"},
+  {"id": 15, "type": "factual", "question": "What is the CAP theorem and how does it affect database design?"},
+  {"id": 16, "type": "comparative", "question": "Compare REST and GraphQL for building APIs."},
+  {"id": 17, "type": "comparative", "question": "Compare Server-Sent Events and WebSockets for streaming LLM output."},
+  {"id": 18, "type": "comparative", "question": "Compare random forests and gradient boosted trees for tabular data."},
+  {"id": 19, "type": "comparative", "question": "Compare RAG and fine-tuning for adding domain knowledge to an LLM."},
+  {"id": 20, "type": "recent", "question": "What are the latest techniques for reducing hallucinations in large language models?"},
+  {"id": 21, "type": "recent", "question": "What is the current state of open-weight large language models?"},
+  {"id": 22, "type": "recent", "question": "What are recent developments in AI agent frameworks and protocols?"},
+  {"id": 23, "type": "recent", "question": "What are current approaches to making LLM inference cheaper and faster?"},
+  {"id": 24, "type": "factual", "question": "How does positional encoding work in the Transformer architecture?"},
+  {"id": 25, "type": "comparative", "question": "Compare SQLite and PostgreSQL for a small web application."}
 ]
