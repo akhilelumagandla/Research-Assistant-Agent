@@ -30,6 +30,12 @@ in findings from the user's earlier threads. When a report is saved, the sources
 saved as memories too (`_remember`, right after `_save_answer`). So a draft that is still
 waiting for approval is never remembered. The /memories routes (app/api/memories.py) let a
 person list, search and delete what is remembered.
+
+Day 13: operations. The routes that start expensive work are rate limited (app/api/ratelimit.py,
+429 + Retry-After), `/ready` reports whether the API can serve requests (database reachable, keys
+configured), a database outage answers 503 instead of a vague 500, and start-up warns about missing
+keys and opens the checkpointer right away so a wrong CHECKPOINT_* setting fails at start, not on
+the first question.
 """
 import json
 import logging
@@ -37,9 +43,12 @@ import time
 from contextlib import asynccontextmanager
 from functools import lru_cache
 
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.types import Command
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from app.agent.checkpoint import close_checkpointer, delete_checkpoints, get_checkpointer
@@ -55,12 +64,22 @@ from app.tools.mcp_client import get_client
 
 from .deps import get_current_user, get_thread_or_404
 from .memories import router as memories_router
-from .schemas import ApprovalDecision, ChatRequest, ChatResponse, ErrorResponse, HealthResponse, RunStatus
+from .ratelimit import rate_limit
+from .schemas import (
+    ApprovalDecision,
+    ChatRequest,
+    ChatResponse,
+    ErrorResponse,
+    HealthResponse,
+    ReadyResponse,
+    RunStatus,
+)
 from .threads import router as threads_router
 
+logging.basicConfig(level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
 
-VERSION = "0.10.0"
+VERSION = "0.13.0"
 
 
 @lru_cache
@@ -71,7 +90,11 @@ def get_graph():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    for name, value in (("GEMINI_API_KEY", settings.gemini_api_key), ("TAVILY_API_KEY", settings.tavily_api_key)):
+        if not value:
+            log.warning("%s is not set: research runs will fail until it is configured.", name)
     init_db()  # create the tables on first start (and enable pgvector on PostgreSQL)
+    get_graph()  # compile the graph and open the checkpointer now: a wrong CHECKPOINT_* setting stops the start-up
     yield
     # Shutdown: stop the MCP server subprocess and close the checkpoint database.
     get_client().close()
@@ -92,9 +115,50 @@ app.include_router(threads_router)
 app.include_router(memories_router)
 
 
+async def _database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    """The database cannot be reached: a clear, retryable 503 instead of a vague 500 (details only in the log)."""
+    log.error("database unavailable on %s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The database is unavailable. Try again in a moment."},
+        headers={"Retry-After": "5"},
+    )
+
+
+app.add_exception_handler(OperationalError, _database_unavailable)
+app.add_exception_handler(PoolTimeoutError, _database_unavailable)
+
+
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
+    """Liveness: the process is up. (Docker uses this one.)"""
     return HealthResponse(status="ok", version=VERSION)
+
+
+def _check_database() -> bool:
+    try:
+        with SessionLocal() as session:
+            session.execute(text("SELECT 1"))
+        return True
+    except Exception:  # noqa: BLE001
+        log.warning("readiness check: the database is not reachable", exc_info=True)
+        return False
+
+
+@app.get("/ready", response_model=ReadyResponse, responses={503: {"model": ReadyResponse}})
+def ready():
+    """Readiness: can the API serve requests? (/health only says the process is alive.)
+    Reports whether the API keys are configured, never their values."""
+    database = _check_database()
+    body = ReadyResponse(
+        status="ready" if database else "not_ready",
+        database=database,
+        llm_key_set=bool(settings.gemini_api_key),
+        search_key_set=bool(settings.tavily_api_key),
+    )
+    if not database:
+        return JSONResponse(status_code=503, content=body.model_dump())
+    return body
 
 
 # ------------------------------------------------------------ persistence
@@ -232,9 +296,11 @@ def _execute(thread_id: str, graph_input) -> ChatResponse:
 @app.post(
     "/chat",
     response_model=ChatResponse,
+    dependencies=[Depends(rate_limit)],
     responses={
         404: {"model": ErrorResponse},
         409: {"model": ErrorResponse},
+        429: {"model": ErrorResponse},
         502: {"model": ErrorResponse},
         500: {"model": ErrorResponse},
     },
@@ -252,6 +318,8 @@ def chat(
 
     With `require_approval: true` the run pauses before the report is final: the response has
     status "awaiting_approval" and the draft; answer it with POST /threads/{thread_id}/resume.
+
+    Rate limited per client: over the limit the answer is 429 with a Retry-After header.
     """
     thread_id = _prepare_thread(db, user, request).id  # 404/409 for a bad thread, before any agent work
     return _execute(thread_id, initial_state(request.question, request.require_approval, user.id))
@@ -295,10 +363,11 @@ _SSE_DOC = {
     },
     404: {"model": ErrorResponse},
     409: {"model": ErrorResponse},
+    429: {"model": ErrorResponse},
 }
 
 
-@app.post("/chat/stream", responses=_SSE_DOC)
+@app.post("/chat/stream", responses=_SSE_DOC, dependencies=[Depends(rate_limit)])
 def chat_stream(
     request: ChatRequest,
     user: User = Depends(get_current_user),
@@ -306,10 +375,10 @@ def chat_stream(
 ) -> StreamingResponse:
     """Same as /chat, but streams progress as Server-Sent Events while the agent works.
 
-    Request validation (422), an unknown thread (404) and a thread with an unfinished run (409)
-    still return normal errors before any streaming starts. Once the stream has begun the status
-    is already 200, so a failure arrives as an `error` event. The question is saved up front; the
-    report is saved when it is finished (if the client disconnects earlier, the report is not saved).
+    Request validation (422), an unknown thread (404), a thread with an unfinished run (409) and the
+    rate limit (429) still return normal errors before any streaming starts. Once the stream has begun
+    the status is already 200, so a failure arrives as an `error` event. The question is saved up front;
+    the report is saved when it is finished (if the client disconnects earlier, the report is not saved).
     """
     graph = get_graph()
     thread_id = _prepare_thread(db, user, request).id
@@ -349,7 +418,13 @@ def read_run(
     )
 
 
-@app.post("/threads/{thread_id}/resume", response_model=ChatResponse, responses={**_RUN_ERRORS, 502: {"model": ErrorResponse}}, tags=["threads"])
+@app.post(
+    "/threads/{thread_id}/resume",
+    response_model=ChatResponse,
+    responses={**_RUN_ERRORS, 429: {"model": ErrorResponse}, 502: {"model": ErrorResponse}},
+    tags=["threads"],
+    dependencies=[Depends(rate_limit)],
+)
 def resume_run(
     thread_id: str,
     body: ApprovalDecision | None = None,
@@ -367,7 +442,12 @@ def resume_run(
     return _execute(thread_id, Command(resume=decision) if decision is not None else None)
 
 
-@app.post("/threads/{thread_id}/resume/stream", responses=_SSE_DOC, tags=["threads"])
+@app.post(
+    "/threads/{thread_id}/resume/stream",
+    responses=_SSE_DOC,
+    tags=["threads"],
+    dependencies=[Depends(rate_limit)],
+)
 def resume_run_stream(
     thread_id: str,
     body: ApprovalDecision | None = None,

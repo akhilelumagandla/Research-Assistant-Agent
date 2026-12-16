@@ -4,6 +4,8 @@ The agent fills and uses its memory by itself (see app/memory/service.py): when 
 saved, the sources it cited become memories; when a new question comes in, the most similar
 memories are added to its sources. These routes let a person inspect that memory and forget
 things. Every route only sees the caller's own memories (see get_current_user).
+
+Day 13: /memories/search calls the embedding API, so it shares the rate limit of the expensive routes.
 """
 import logging
 
@@ -16,6 +18,7 @@ from app.db.session import get_db
 from app.memory import embeddings, store
 
 from .deps import get_current_user
+from .ratelimit import rate_limit
 from .schemas import ErrorResponse, MemoriesCleared, MemoryOut
 
 log = logging.getLogger(__name__)
@@ -54,7 +57,8 @@ def list_memories(
 @router.get(
     "/search",
     response_model=list[MemoryOut],
-    responses={409: {"model": ErrorResponse}, 502: {"model": ErrorResponse}},
+    dependencies=[Depends(rate_limit)],
+    responses={409: {"model": ErrorResponse}, 429: {"model": ErrorResponse}, 502: {"model": ErrorResponse}},
 )
 def search_memories(
     q: str = Query(min_length=3, max_length=500, description="What to look for (meaning, not exact words)."),

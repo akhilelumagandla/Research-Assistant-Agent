@@ -10,7 +10,10 @@ Day 9: every test also gets a fresh in-memory checkpointer (never checkpoints.db
 Day 10: embeddings are faked too (a word-hashing "embedding": texts that share words get a
 high cosine similarity, so recall can be tested offline), and long-term memory is switched OFF
 by default, so the older tests keep seeing exactly the sources they expect. Tests of the
-memory itself use the `memory_on` fixture from tests/test_memory.py."""
+memory itself use the `memory_on` fixture from tests/test_memory.py.
+
+Day 13: rate limiting is switched OFF by default (many tests call /chat several times in a row);
+tests/test_ops.py switches it on."""
 import hashlib
 import re
 from types import SimpleNamespace
@@ -144,3 +147,14 @@ def memory_checkpointer(monkeypatch):
     yield
     checkpoint.get_checkpointer.cache_clear()
     real_get_graph.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def no_rate_limit(monkeypatch):
+    """Rate limiting is OFF in tests (many of them call /chat several times); tests/test_ops.py switches it on."""
+    from app.api.ratelimit import limiter
+
+    monkeypatch.setattr(settings, "rate_limit_enabled", False)
+    limiter.reset()
+    yield
+    limiter.reset()

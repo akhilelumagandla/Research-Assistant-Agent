@@ -6,7 +6,7 @@ writes a cited report, and critiques its own draft before returning it.
 Conversations and results are persisted so any chat can be resumed, a run can
 pause for a human to approve the report, and findings are **remembered across chats**.
 
-> Status: Day 11 of 14. The research loop (recall, planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), saves every question and report in a database grouped into threads (`/threads` endpoints), saves its own progress with a LangGraph checkpointer (**pause for human approval**, **resume after a failure or restart**), has **long-term memory** (the sources a finished report cited are stored as vectors and recalled in later chats), and now has a **Streamlit frontend**: thread list, chat history, live streaming, approval buttons and a memory panel.
+> Status: Day 13 of 14. The research loop (recall, planner, searcher, reader, writer, critic with a 2-round revise loop) gets its tools from our own MCP server, is served over HTTP by a FastAPI app (`POST /chat`), streams live progress with Server-Sent Events (`POST /chat/stream`), saves every question and report in a database grouped into threads (`/threads` endpoints), saves its own progress with a LangGraph checkpointer (**pause for human approval**, **resume after a failure or restart**), has **long-term memory** (the sources a finished report cited are stored as vectors and recalled in later chats), has a **Streamlit frontend** (thread list, chat history, live streaming, approval buttons, memory panel), and now **starts with one command in Docker** (`docker compose up --build`: PostgreSQL + pgvector, API and frontend), with **rate limits**, a **readiness check** and clear errors when the database is down.
 
 ## Problem
 
@@ -74,6 +74,7 @@ Client → FastAPI (app/api/main.py) → compiled LangGraph (built once) ⇄ MCP
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Liveness check: `{"status": "ok", "version": "..."}` |
+| `GET /ready` | Readiness check (Day 13): `200` when the database answers, `503` when not. Also says whether the API keys are set (true/false, never their values) |
 | `POST /chat` | Body `{"question": "...", "thread_id": "...", "require_approval": false}` (question 3-500 chars; `thread_id` and `require_approval` optional). Runs the whole agent. Returns `status` (`completed` or `awaiting_approval`), `thread_id`, `message_id`, `question`, `report`, `sub_questions`, `sources`, `revision_count`, `elapsed_seconds` |
 | `POST /chat/stream` | Same body. Streams progress as Server-Sent Events (see below), ending with the same data as `/chat` (or a pause) |
 | `GET /threads` | Your threads, most recently active first (`?limit=50&offset=0`), each with its `message_count` |
@@ -91,7 +92,7 @@ Client → FastAPI (app/api/main.py) → compiled LangGraph (built once) ⇄ MCP
 | `DELETE /memories` | Forget everything stored for you: `{"deleted": n}` |
 | `GET /docs` | Interactive Swagger UI (try `/chat` from the browser; it cannot show a live stream) |
 
-Status codes for `/chat`: `200` success (or paused for approval), `404` unknown `thread_id`, `409` the thread still has an unfinished run, `422` invalid request, `502` the agent failed in a known way (all searches failed, missing API key...), `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
+Status codes for `/chat`: `200` success (or paused for approval), `404` unknown `thread_id`, `409` the thread still has an unfinished run, `422` invalid request, `429` rate limit reached (see `Retry-After`), `502` the agent failed in a known way (all searches failed, missing API key...), `503` the database is unavailable, `500` unexpected bug. A call takes roughly 30-120 seconds because it runs the full loop.
 
 Streaming (Day 7):
 
@@ -143,7 +144,7 @@ every finished step ──save──▶ checkpoint (SQLite file checkpoints.db),
    interrupt() in approval node ──┘  GET /threads/{id}/run → "awaiting_approval"  POST /threads/{id}/resume {"approved": ...}
 ```
 
-- **Checkpointer** (`app/agent/checkpoint.py`): LangGraph saves the whole agent state after every node. The default is a SQLite file (`CHECKPOINT_PATH`, `checkpoints.db`), separate from `research.db` because LangGraph owns its tables. `CHECKPOINT_BACKEND=memory` keeps checkpoints in RAM (the tests), `postgres` is prepared for deployment (`pip install -e ".[postgres]"`, set `CHECKPOINT_POSTGRES_URL`).
+- **Checkpointer** (`app/agent/checkpoint.py`): LangGraph saves the whole agent state after every node. The default is a SQLite file (`CHECKPOINT_PATH`, `checkpoints.db`), separate from `research.db` because LangGraph owns its tables. `CHECKPOINT_BACKEND=memory` keeps checkpoints in RAM (the tests), `postgres` is what the Docker setup uses (`pip install -e ".[postgres]"`, set `CHECKPOINT_POSTGRES_URL`).
 - **Human approval** (`app/agent/approval.py`): start a run with `"require_approval": true`. After the critic is done, the `approval` node calls `interrupt()`: the run is saved and stops, nothing keeps running or waiting in memory. The response has `status: "awaiting_approval"` and the draft. Answer with `POST /threads/{id}/resume`: `{"approved": true}` makes the draft final (and saves it), `{"approved": false, "feedback": "..."}` sends it back to the writer with your feedback; the new draft goes through the critic and comes back for approval. After `MAX_HUMAN_REVISIONS` (default 3) rejections the run ends with the last draft instead of looping forever.
 - **Resuming after a failure or restart**: if a run dies halfway (a failed search, a restart, Ctrl+C), the saved state is kept. `GET /threads/{id}/run` says `interrupted` and the next step; `POST /threads/{id}/resume` with no body continues from the last finished step without repeating the earlier work (and its LLM and search costs).
 - A thread with an unfinished run refuses new questions (`409`) until the run is resumed or discarded (`DELETE /threads/{id}/run`). The question of a discarded run stays in the history; no report is saved for it.
@@ -176,7 +177,7 @@ Frontend (Day 11):
 Browser ⇄ Streamlit (frontend/app.py) ──▶ ApiClient (frontend/api_client.py, httpx) ──HTTP / SSE──▶ FastAPI
 ```
 
-- **Run it:** start the API (`uvicorn app.api.main:app --reload`), then in a second terminal `streamlit run frontend/app.py`, and open http://localhost:8501. `API_URL` (environment variable, default `http://127.0.0.1:8000`) points it at another API.
+- **Run it:** start the API (`uvicorn app.api.main:app --reload`), then in a second terminal `streamlit run frontend/app.py`, and open http://localhost:8501. `API_URL` (environment variable, default `http://127.0.0.1:8000`) points it at another API. With Docker (below) both start together.
 - **Sidebar:** a *User* box (sent as `X-User`, so each name has its own chats and memory; changing it starts a new chat), the *Ask me to approve reports* switch, *New chat*, the **thread list** (most recent first; click to open), rename / delete for the open chat, and *What I remember* (list, search by meaning, forget one finding or everything).
 - **Main area:** the open thread's **history** (every question and report, with critic rounds, timing, the research plan and a Markdown download), and the chat box. A new chat is created by the first question.
 - **Streaming:** a question runs through `POST /chat/stream`. A status box lists each step as it finishes (including how many earlier findings were recalled), and the writer's draft appears token by token as a preview. When the run ends, the page reloads the saved history, which shows the final report (invalid citations removed, Sources list added).
@@ -185,12 +186,28 @@ Browser ⇄ Streamlit (frontend/app.py) ──▶ ApiClient (frontend/api_client
 - **Design:** the frontend never imports the agent. It only speaks the HTTP API, so it could run on another machine. `api_client.py` has no Streamlit code and is tested with a mock transport (`tests/test_frontend_client.py`); the page itself is tested headless with Streamlit's `AppTest` against a fake client (`tests/test_frontend_app.py`, skipped when Streamlit is not installed).
 - **Known limits:** Streamlit re-runs the script on every click, so clicking another thread *while* a run streams stops the live view (the run is saved: continue it from its thread). The stream is also not saved if the browser tab closes before the report arrives, for the same reason as in the API (see `/chat/stream`). There is no login: the user name is a label, not security.
 
+Docker, rate limits and error handling (Day 13):
+
+```
+docker compose up --build
+   ├─ db        PostgreSQL 16 + pgvector      chat history, long-term memory AND the checkpointer
+   ├─ api       uvicorn app.api.main:app      port 8000   (gets the API keys from .env)
+   └─ frontend  streamlit run frontend/app.py port 8501   (talks to http://api:8000, never sees the keys)
+```
+
+- **One image, two services:** the `Dockerfile` installs the dependencies listed in `pyproject.toml` (in their own cached layer), copies `app/`, `mcp_server/` and `frontend/`, and runs as a non-root user. The API runs it with `uvicorn`, the frontend service with `streamlit run`. The MCP server still starts as a subprocess inside the `api` container.
+- **Secrets:** keys live only in your local `.env` (git-ignored, and excluded from the image by `.dockerignore`). Compose passes them to the `api` container at run time; they are never in the image, in `docker-compose.yml` or in the logs, and the `frontend` container does not get them. `.env.example` has empty values only (a test checks it). The database password is `POSTGRES_PASSWORD` (default `research`; change it for anything public, letters and digits only).
+- **Which database?** Compose overrides `DATABASE_URL` and `CHECKPOINT_*` for the `api` container, so Docker always uses the `db` container whatever your local `.env` says (SQLite for plain local runs still works).
+- **Rate limits** (`app/api/ratelimit.py`): `/chat`, `/chat/stream`, `/threads/{id}/resume(/stream)` and `/memories/search` start LLM, search or embedding work, so each client IP may call them `RATE_LIMIT_REQUESTS` times per `RATE_LIMIT_WINDOW_SECONDS` (default 10 per 60 s). Beyond that the API answers `429` with a `Retry-After` header, before a thread is created or the agent starts. Cheap routes (`/health`, `/threads`, ...) are not limited. The counters are in memory, which fits a single API process. Behind a reverse proxy set `TRUST_PROXY_HEADERS=true` so the real client address is used; never set it when the API is directly reachable.
+- **Errors:** an unreachable database answers `503` with `Retry-After` instead of a vague `500`; no connection details are returned (they are logged). `/ready` runs a real query (Docker's healthcheck uses the cheaper `/health`). At start-up the API warns about missing keys and opens the checkpointer immediately, so a wrong `CHECKPOINT_*` setting stops the container at start instead of failing the first question. `LOG_LEVEL` sets the log level.
+- **Stop / reset:** `docker compose down` keeps the data (the `pgdata` volume); `docker compose down -v` wipes it.
+
 Planned system (built over later days):
 
 ```
 Streamlit → FastAPI (SSE streaming) → LangGraph agent ⇄ custom MCP server
                   │                     │
-                  │                     └→ checkpointer (checkpoints.db)
+                  │                     └→ checkpointer (checkpoints.db, or PostgreSQL in Docker)
                   └→ SQL database (users, threads, messages) + pgvector (long-term memory)
 ```
 
@@ -218,19 +235,20 @@ research-agent/
 │   ├── agent/        # state, nodes, approval, graph, prompts, retry, streaming, checkpoint
 │   ├── tools/        # search, fetch, pdf, arxiv, MCP client and gateway
 │   ├── memory/       # long-term memory: embeddings, vector store, recall/remember service
-│   ├── api/          # FastAPI app (main.py), /threads and /memories routes, dependencies, Pydantic schemas
+│   ├── api/          # FastAPI app (main.py), /threads and /memories routes, rate limiter, dependencies, Pydantic schemas
 │   ├── db/           # SQLAlchemy models, engine/sessions, crud helpers
 │   └── config.py     # settings from environment variables
 ├── frontend/         # Streamlit app (app.py) and its HTTP/SSE client (api_client.py)
 ├── .streamlit/       # Streamlit settings (config.toml)
 ├── mcp_server/       # custom MCP server (web_search, fetch_webpage, read_pdf, fetch_arxiv)
 ├── scripts/          # stream_cli.py: terminal client with live progress, approval, resume and memory commands
-├── evals/            # test questions and scoring
+├── evals/            # test questions, LLM judges and the evaluation runner
 ├── tests/
 ├── .env.example
-├── docker-compose.yml  # PostgreSQL + pgvector for long-term memory (Day 13 adds the API)
+├── .dockerignore       # keeps .env, databases and tests out of the image
+├── docker-compose.yml  # db (PostgreSQL + pgvector) + api + frontend: `docker compose up --build`
 ├── pyproject.toml
-├── Dockerfile
+├── Dockerfile          # one image for the API and the frontend
 └── README.md
 ```
 
@@ -249,7 +267,7 @@ pip install -e ".[dev,frontend]"
 cp .env.example .env        # Windows: copy .env.example .env  (then add your keys)
 ```
 
-Optional, for real pgvector search (Day 10): run PostgreSQL with the extension and point `DATABASE_URL` at it.
+Optional, for real pgvector search (Day 10) without running the app in Docker: run PostgreSQL with the extension and point `DATABASE_URL` at it.
 
 ```bash
 docker compose up -d db                 # PostgreSQL 16 + pgvector on localhost:5432
@@ -274,7 +292,19 @@ python scripts/stream_cli.py --resume <thread_id>        # continue a paused or 
 python scripts/stream_cli.py --thread <id> "a follow-up question"   # continue a saved thread
 python scripts/stream_cli.py --memories                  # list what the agent remembers
 python scripts/stream_cli.py --search-memory "boosting"  # search your memory by meaning
+python -m evals.run_eval --limit 3 --delay 10            # a small evaluation smoke run (needs API keys)
 ```
+
+### Run everything with Docker (Day 13)
+
+```bash
+cp .env.example .env            # Windows: copy .env.example .env, then add GEMINI_API_KEY and TAVILY_API_KEY
+docker compose up --build       # db (PostgreSQL + pgvector), api, frontend
+```
+
+- API and docs: http://localhost:8000/docs, frontend: http://localhost:8501, readiness: http://localhost:8000/ready
+- `docker compose down` stops everything and keeps the data (the `pgdata` volume); `docker compose down -v` also wipes it.
+- To see the rate limit work without spending quota, set `RATE_LIMIT_REQUESTS=2` in `.env`, restart the `api` container and send three `POST /chat/stream` calls: the third answers `429`.
 
 Call the API (Windows PowerShell):
 
@@ -358,5 +388,6 @@ A failed `/chat` returns an error without a thread id: find the thread with `GET
 - [x] Day 9: LangGraph checkpointer, human approval before the final report, resumable runs
 - [x] Day 10: long-term memory (pgvector): cited findings stored as vectors and recalled across threads
 - [x] Day 11: Streamlit frontend: thread list, history, live streaming, approval and memory panel
-- [ ] Day 12: evaluation (20-30 questions, citation accuracy, cost and latency, LangSmith)
-- [ ] Day 13-14: Docker, deploy, demo
+- [x] Day 12: evaluation harness (20-30 questions, citation accuracy, cost and latency, LangSmith)
+- [x] Day 13: Docker + compose (one-command startup), rate limits, readiness check, database-outage handling, ops tests
+- [ ] Day 14: deploy, demo GIF, final README with eval results

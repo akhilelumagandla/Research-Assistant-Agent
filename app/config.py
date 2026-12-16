@@ -62,6 +62,13 @@ class Settings(BaseSettings):
     eval_price_output_per_m: float = 0.0
     eval_tavily_cost_per_search: float = 0.008  # USD per basic search (1 credit); check your Tavily plan
 
+    # Day 13: operations (logging and rate limiting, see app/api/ratelimit.py)
+    log_level: str = "INFO"
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = 10  # research runs / expensive calls allowed per client...
+    rate_limit_window_seconds: int = 60  # ...in this many seconds
+    trust_proxy_headers: bool = False  # True only behind a reverse proxy: use X-Forwarded-For as the client address
+
     llm_model: str = "gemini-3.8-flash"
     fetch_user_agent: str = "ResearchAssistantBot/0.1 (+https://github.com/akhilelumagandla/Research-Assistant-Agent) httpx"
 

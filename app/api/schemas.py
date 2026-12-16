@@ -71,6 +71,15 @@ class HealthResponse(BaseModel):
     version: str
 
 
+class ReadyResponse(BaseModel):
+    """Readiness (Day 13): can the API serve requests? Never contains secret values."""
+
+    status: Literal["ready", "not_ready"]
+    database: bool = Field(description="Can the API run a query on its database?")
+    llm_key_set: bool = Field(description="Is GEMINI_API_KEY configured? (the key itself is never returned)")
+    search_key_set: bool = Field(description="Is TAVILY_API_KEY configured?")
+
+
 class ErrorResponse(BaseModel):
     detail: str
 
